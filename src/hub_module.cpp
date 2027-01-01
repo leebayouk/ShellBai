@@ -139,7 +139,13 @@ struct ActionButton {
 struct HubState {
     HWND hwnd = nullptr;
     HWND hwndTooltip = nullptr;
-    ULONG_PTR gdiplusToken = 0;
+    bool updating = false;
+    int updatePercent = 0;
+    HDC bufDC = nullptr;
+    HBITMAP bufBmp = nullptr;
+    HGDIOBJ bufOld = nullptr;
+    int bufW = 0;
+    int bufH = 0;
     HFONT hFont = nullptr;
     HFONT hBoldFont = nullptr;
     HFONT hTitleFont = nullptr;
@@ -938,15 +944,32 @@ void DrawRoundedRect(HDC hdc, const RECT& r, int radius, COLORREF fill, COLORREF
     DeleteObject(pen);
 }
 
+void FreeHubBackBuffer() {
+    if (g_hub.bufDC) {
+        if (g_hub.bufOld) SelectObject(g_hub.bufDC, g_hub.bufOld);
+        DeleteDC(g_hub.bufDC);
+        g_hub.bufDC = nullptr;
+        g_hub.bufOld = nullptr;
+    }
+    if (g_hub.bufBmp) { DeleteObject(g_hub.bufBmp); g_hub.bufBmp = nullptr; }
+    g_hub.bufW = g_hub.bufH = 0;
+}
+
 void PaintHub(HWND hwnd, HDC hdc) {
     RECT rc{};
     GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_hub.bufDC || g_hub.bufW != w || g_hub.bufH != h) {
+        FreeHubBackBuffer();
+        g_hub.bufDC = CreateCompatibleDC(hdc);
+        g_hub.bufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_hub.bufOld = SelectObject(g_hub.bufDC, g_hub.bufBmp);
+        g_hub.bufW = w;
+        g_hub.bufH = h;
+    }
+    HDC mem = g_hub.bufDC;
 
     const auto& pal = Palette();
     HBRUSH bgBr = CreateSolidBrush(pal.bg);
@@ -1044,13 +1067,25 @@ void PaintHub(HWND hwnd, HDC hdc) {
     SetTextColor(mem, pal.accent);
     DrawTextW(mem, L"Win+E Files  |  Win+PrtScn Shot  |  Win+Shift+S Snip", -1, &rKeys, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Compact status strip under right column
+    // Compact status strip under right column (shows live progress bar during update)
     RECT stCard{394, 554, 764, 584};
     DrawRoundedRect(mem, stCard, 10, pal.card, pal.cardBorder);
     SelectObject(mem, g_hub.hSmallFont);
-    SetTextColor(mem, pal.muted);
-    RECT stTxt{406, 556, 754, 582};
-    DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (g_hub.updating) {
+        SetTextColor(mem, pal.text);
+        RECT stTxt{406, 556, 754, 570};
+        DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        RECT pTrack{406, 573, 754, 580};
+        DrawRoundedRect(mem, pTrack, 4, pal.barTrack, pal.barTrack);
+        int fillW = ((pTrack.right - pTrack.left) * std::clamp<int>(g_hub.updatePercent, 2, 100)) / 100;
+        RECT pFill{pTrack.left, pTrack.top, pTrack.left + std::max<int>(6, fillW), pTrack.bottom};
+        DrawRoundedRect(mem, pFill, 4, pal.accent, pal.accent);
+    } else {
+        SetTextColor(mem, pal.muted);
+        RECT stTxt{406, 556, 754, 582};
+        DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
 
     {
         Gdiplus::Graphics g(mem);
@@ -1141,9 +1176,6 @@ void PaintHub(HWND hwnd, HDC hdc) {
     DeleteObject(outPen);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 void HandleHubButtonClick(HWND hwnd, ActionId id) {
@@ -1208,26 +1240,18 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
             }
             break;
         case ActionId::UpdateBtn:
+            if (g_hub.updating) break;
             if (g_hub.pendingUpdate.success && g_hub.pendingUpdate.updateAvailable) {
                 std::wstring prompt = L"Download and install ShellBai " + g_hub.pendingUpdate.latestTag + L" now?\nShellBai will restart automatically.";
                 if (MessageBoxW(hwnd, prompt.c_str(), L"ShellBai Auto-Updater", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                    g_hub.updating = true;
+                    g_hub.updatePercent = 5;
                     g_hub.updateBtnText = L"Updating...";
+                    g_hub.statusText = L"Starting download...";
                     LayoutHubGeometry();
                     InvalidateRect(hwnd, nullptr, FALSE);
-                    std::wstring err;
                     bool relaunchShell = IsShellTaskbarOpen() || IsFullShellActuallyActive() || (FindWindowW(L"ShellBaiTaskbar", nullptr) != nullptr);
-                    if (DownloadAndInstallUpdate(hwnd, g_hub.pendingUpdate, relaunchShell, true, err)) {
-                        if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
-                            PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
-                        }
-                        CloseShellTaskbar();
-                        PostQuitMessage(0);
-                    } else {
-                        MessageBoxW(hwnd, err.c_str(), L"Update Failed", MB_ICONERROR | MB_OK);
-                        g_hub.updateBtnText = L"Retry Update";
-                        LayoutHubGeometry();
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    }
+                    StartAsyncUpdateInstall(hwnd, g_hub.pendingUpdate, relaunchShell, true);
                 }
             } else {
                 g_hub.updateBtnText = L"Checking...";
@@ -1244,7 +1268,6 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_hub.hwnd = hwnd;
-            if (!g_hub.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_hub.gdiplusToken, &gsi, nullptr); }
             AllowIpcMessages(hwnd);
             g_hub.hwndTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                 WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1324,6 +1347,44 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_SHELLBAI_UPDATE_PROGRESS: {
+            g_hub.updating = true;
+            g_hub.updatePercent = std::clamp<int>(static_cast<int>(wp), 0, 100);
+            if (auto* txt = reinterpret_cast<std::wstring*>(lp)) {
+                g_hub.statusText = *txt;
+                delete txt;
+            }
+            g_hub.updateBtnText = std::to_wstring(g_hub.updatePercent) + L"%";
+            LayoutHubGeometry();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_SHELLBAI_UPDATE_DONE: {
+            bool ok = (wp != 0);
+            std::wstring errText;
+            if (auto* ep = reinterpret_cast<std::wstring*>(lp)) {
+                errText = *ep;
+                delete ep;
+            }
+            if (ok) {
+                if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
+                    PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
+                }
+                CloseShellTaskbar();
+                PostQuitMessage(0);
+            } else {
+                g_hub.updating = false;
+                g_hub.updatePercent = 0;
+                g_hub.updateBtnText = L"Retry Update";
+                g_hub.statusText = errText.empty() ? L"Update failed." : errText;
+                LayoutHubGeometry();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                MessageBoxW(hwnd, g_hub.statusText.c_str(), L"Update Failed", MB_ICONERROR | MB_OK);
+            }
+            return 0;
+        }
+
         case WM_NCHITTEST: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &pt);
@@ -1393,12 +1454,12 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_RAM_ID);
+            FreeHubBackBuffer();
             if (g_hub.hFont) { DeleteObject(g_hub.hFont); g_hub.hFont = nullptr; }
             if (g_hub.hBoldFont) { DeleteObject(g_hub.hBoldFont); g_hub.hBoldFont = nullptr; }
             if (g_hub.hTitleFont) { DeleteObject(g_hub.hTitleFont); g_hub.hTitleFont = nullptr; }
             if (g_hub.hSmallFont) { DeleteObject(g_hub.hSmallFont); g_hub.hSmallFont = nullptr; }
             if (g_hub.hwndTooltip && IsWindow(g_hub.hwndTooltip)) { DestroyWindow(g_hub.hwndTooltip); g_hub.hwndTooltip = nullptr; }
-            if (g_hub.gdiplusToken) { Gdiplus::GdiplusShutdown(g_hub.gdiplusToken); g_hub.gdiplusToken = 0; }
             g_hub.hwnd = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();

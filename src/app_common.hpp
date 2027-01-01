@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.14"
+#define SHELLBAI_VERSION_W L"1.0.16"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -22,6 +22,8 @@
 
 constexpr UINT WM_SHELLBAI_IPC = WM_APP + 42;
 constexpr UINT WM_SHELLBAI_UPDATE_RESULT = WM_APP + 43;
+constexpr UINT WM_SHELLBAI_UPDATE_PROGRESS = WM_APP + 44;
+constexpr UINT WM_SHELLBAI_UPDATE_DONE = WM_APP + 45;
 
 enum ShellBaiIpcCmd : WPARAM {
     IPC_OPEN_HUB = 1,
@@ -40,6 +42,12 @@ inline HICON LoadAppIcon(bool smallIcon = false) {
     int sz = smallIcon ? GetSystemMetrics(SM_CXSMICON) : GetSystemMetrics(SM_CXICON);
     HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR));
     return h ? h : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+inline HICON LoadExplorerIcon(bool smallIcon = false) {
+    int sz = smallIcon ? GetSystemMetrics(SM_CXSMICON) : GetSystemMetrics(SM_CXICON);
+    HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_EXPLORER_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR));
+    return h ? h : LoadAppIcon(smallIcon);
 }
 
 inline void AllowIpcMessages(HWND hwnd) {

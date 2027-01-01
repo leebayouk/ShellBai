@@ -63,7 +63,11 @@ struct RegValueEntry {
 struct RegState {
     HWND hwnd = nullptr;
     HWND hwndTooltip = nullptr;
-    ULONG_PTR gdiplusToken = 0;
+    HDC bufDC = nullptr;
+    HBITMAP bufBmp = nullptr;
+    HGDIOBJ bufOld = nullptr;
+    int bufW = 0;
+    int bufH = 0;
     HWND hwndAddr = nullptr;
     HWND hwndTree = nullptr;
     HWND hwndList = nullptr;
@@ -314,14 +318,31 @@ void LayoutRegButtons() {
     add(IDM_REG_REFRESH,   L"Refresh (F5)", 32);
 }
 
+void FreeRegBackBuffer() {
+    if (g_reg.bufDC) {
+        if (g_reg.bufOld) SelectObject(g_reg.bufDC, g_reg.bufOld);
+        DeleteDC(g_reg.bufDC);
+        g_reg.bufDC = nullptr;
+        g_reg.bufOld = nullptr;
+    }
+    if (g_reg.bufBmp) { DeleteObject(g_reg.bufBmp); g_reg.bufBmp = nullptr; }
+    g_reg.bufW = g_reg.bufH = 0;
+}
+
 void PaintRegChrome(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_reg.bufDC || g_reg.bufW != w || g_reg.bufH != h) {
+        FreeRegBackBuffer();
+        g_reg.bufDC = CreateCompatibleDC(hdc);
+        g_reg.bufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_reg.bufOld = SelectObject(g_reg.bufDC, g_reg.bufBmp);
+        g_reg.bufW = w;
+        g_reg.bufH = h;
+    }
+    HDC mem = g_reg.bufDC;
 
     HBRUSH bg = CreateSolidBrush(COL_BG);
     FillRect(mem, &rc, bg);
@@ -420,16 +441,12 @@ void PaintRegChrome(HWND hwnd, HDC hdc) {
     DrawTextW(mem, g_reg.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_reg.hwnd = hwnd;
-            if (!g_reg.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_reg.gdiplusToken, &gsi, nullptr); }
             ApplyDarkModeToWindow(hwnd);
             g_reg.hBgBrush = CreateSolidBrush(COL_BG);
             g_reg.hEditBrush = CreateSolidBrush(COL_SURFACE);
@@ -679,8 +696,8 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_reg.hBgBrush) { DeleteObject(g_reg.hBgBrush); g_reg.hBgBrush = nullptr; }
             if (g_reg.hEditBrush) { DeleteObject(g_reg.hEditBrush); g_reg.hEditBrush = nullptr; }
             g_reg.values.clear(); g_reg.values.shrink_to_fit();
+            FreeRegBackBuffer();
             if (g_reg.hwndTooltip && IsWindow(g_reg.hwndTooltip)) { DestroyWindow(g_reg.hwndTooltip); g_reg.hwndTooltip = nullptr; }
-            if (g_reg.gdiplusToken) { Gdiplus::GdiplusShutdown(g_reg.gdiplusToken); g_reg.gdiplusToken = 0; }
             g_reg.hwnd = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();

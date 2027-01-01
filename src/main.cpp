@@ -3,6 +3,8 @@
 
 #include <commctrl.h>
 #include <objbase.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <cwchar>
 
 void RequestQuitIfNoWindows() {
@@ -76,6 +78,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    ULONG_PTR gdipToken = 0;
+    Gdiplus::GdiplusStartupInput gdipIn;
+    Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr);
     INITCOMMONCONTROLSEX icc{
         sizeof(icc),
         ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_DATE_CLASSES | ICC_STANDARD_CLASSES
@@ -102,6 +107,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         DispatchMessageW(&msg);
     }
 
+    if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
     CoUninitialize();
     if (hMutex) CloseHandle(hMutex);
     return static_cast<int>(msg.wParam);

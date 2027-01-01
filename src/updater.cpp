@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -58,7 +59,8 @@ bool IsNewerVersion(const std::wstring& candidate, const std::wstring& current) 
     return false;
 }
 
-bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outStatus) {
+bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outStatus,
+                     const std::function<void(size_t, size_t)>& onProgress = nullptr) {
     outBody.clear();
     outStatus = 0;
 
@@ -73,7 +75,7 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
 
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSession = WinHttpOpen(L"ShellBai-Updater/1.0.14", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"ShellBai-Updater/1.0.16", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return false;
 
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -95,12 +97,20 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
         DWORD statusSize = sizeof(outStatus);
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
         if (outStatus >= 200 && outStatus < 300) {
+            size_t totalBytes = 0;
+            wchar_t clBuf[64]{};
+            DWORD clSz = sizeof(clBuf);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSz, WINHTTP_NO_HEADER_INDEX)) {
+                totalBytes = static_cast<size_t>(_wcstoui64(clBuf, nullptr, 10));
+                if (totalBytes > 0 && totalBytes <= 64 * 1024 * 1024) outBody.reserve(totalBytes);
+            }
             DWORD avail = 0;
             while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
                 std::vector<char> chunk(avail);
                 DWORD readBytes = 0;
                 if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes) || readBytes == 0) break;
                 outBody.append(chunk.data(), readBytes);
+                if (onProgress) onProgress(outBody.size(), totalBytes);
                 if (outBody.size() > 64 * 1024 * 1024) break;
             }
             ok = true;
@@ -203,16 +213,35 @@ void StartAsyncUpdateCheck(HWND notifyHwnd) {
     }).detach();
 }
 
-bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub, std::wstring& outError) {
+bool PerformUpdateInstallSync(HWND notifyHwnd, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub, std::wstring& outError) {
+    auto report = [&](int pct, const wchar_t* stage) {
+        if (notifyHwnd && IsWindow(notifyHwnd)) {
+            auto* txt = new std::wstring(stage);
+            if (!PostMessageW(notifyHwnd, WM_SHELLBAI_UPDATE_PROGRESS, static_cast<WPARAM>(pct), reinterpret_cast<LPARAM>(txt))) delete txt;
+        }
+    };
+
     if (info.exeDownloadUrl.empty()) { outError = L"Release does not contain a direct ShellBai.exe download URL."; return false; }
+    report(5, L"Downloading ShellBai update...");
 
     std::string exeBytes;
     DWORD status = 0;
-    if (!HttpGetToBuffer(info.exeDownloadUrl, exeBytes, status) || exeBytes.size() < 4096) {
+    int lastPct = 5;
+    auto onProg = [&](size_t got, size_t total) {
+        int pct = (total > 0) ? (5 + static_cast<int>((got * 80ULL) / total)) : std::min<int>(80, 5 + static_cast<int>(got / 8192));
+        pct = std::clamp<int>(pct, 5, 85);
+        if (pct >= lastPct + 2 || pct == 85) {
+            lastPct = pct;
+            std::wstring msg = L"Downloading update... " + std::to_wstring(pct) + L"%";
+            report(pct, msg.c_str());
+        }
+    };
+    if (!HttpGetToBuffer(info.exeDownloadUrl, exeBytes, status, onProg) || exeBytes.size() < 4096) {
         outError = L"Failed to download new ShellBai.exe from GitHub.";
         return false;
     }
 
+    report(88, L"Verifying SHA-256 integrity...");
     if (!info.shaDownloadUrl.empty()) {
         std::string shaText; DWORD shaStatus = 0;
         if (HttpGetToBuffer(info.shaDownloadUrl, shaText, shaStatus) && shaText.size() >= 64) {
@@ -231,6 +260,7 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
         }
     }
 
+    report(93, L"Installing update...");
     fs::path currentExe = GetExePath();
     fs::path stagedExe = currentExe;
     stagedExe += L".new";
@@ -309,5 +339,19 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    report(100, L"Restarting ShellBai...");
     return true;
+}
+
+void StartAsyncUpdateInstall(HWND notifyHwnd, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub) {
+    std::thread([notifyHwnd, info, relaunchShellMode, relaunchHub]() {
+        std::wstring err;
+        bool ok = PerformUpdateInstallSync(notifyHwnd, info, relaunchShellMode, relaunchHub, err);
+        if (notifyHwnd && IsWindow(notifyHwnd)) {
+            auto* errPtr = ok ? nullptr : new std::wstring(err);
+            if (!PostMessageW(notifyHwnd, WM_SHELLBAI_UPDATE_DONE, ok ? 1 : 0, reinterpret_cast<LPARAM>(errPtr))) {
+                delete errPtr;
+            }
+        }
+    }).detach();
 }

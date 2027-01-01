@@ -148,7 +148,13 @@ struct ExplorerState {
     bool showHidden = false;
     int splitterX = 220;
     bool draggingSplitter = false;
-    ULONG_PTR gdiplusToken = 0;
+    RECT addrFrameRc{};
+    RECT searchFrameRc{};
+    HDC chromeBufDC = nullptr;
+    HBITMAP chromeBufBmp = nullptr;
+    HGDIOBJ chromeBufOld = nullptr;
+    int chromeBufW = 0;
+    int chromeBufH = 0;
 
     WNDPROC origAddressProc = nullptr;
     WNDPROC origSearchProc = nullptr;
@@ -595,7 +601,7 @@ void OpenImageInBuiltInViewer(const std::wstring& targetPath) {
         HINSTANCE hInst = GetModuleHandleW(nullptr);
         if (!regViewer) {
             WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = ImageViewerProc; wc.hInstance = hInst;
-            wc.hIcon = LoadAppIcon(false); wc.hIconSm = LoadAppIcon(true);
+            wc.hIcon = LoadExplorerIcon(false); wc.hIconSm = LoadExplorerIcon(true);
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"ExplorerBaiImageViewer";
             RegisterClassExW(&wc);
             regViewer = true;
@@ -1521,25 +1527,28 @@ void LayoutControls(int width, int height) {
     int searchW = std::clamp<int>(avail / 4, 110, 195);
     int addressW = std::max<int>(110, avail - searchW - 8);
 
-    MoveWindow(g_exp.hwndAddress, x, EXP_BAR_Y + 2, addressW, EXP_BAR_H - 4, TRUE);
-    MoveWindow(g_exp.hwndSearch, x + addressW + 8, EXP_BAR_Y + 2, searchW, EXP_BAR_H - 4, TRUE);
+    g_exp.addrFrameRc = {x, EXP_BAR_Y, x + addressW, EXP_BAR_Y + EXP_BAR_H};
+    g_exp.searchFrameRc = {x + addressW + 8, EXP_BAR_Y, x + addressW + 8 + searchW, EXP_BAR_Y + EXP_BAR_H};
 
-    int contentH = std::max<int>(50, height - EXP_CONTENT_Y - EXP_STATUS_H);
+    MoveWindow(g_exp.hwndAddress, g_exp.addrFrameRc.left + 3, g_exp.addrFrameRc.top + 6, std::max<int>(20, addressW - 6), EXP_BAR_H - 11, TRUE);
+    MoveWindow(g_exp.hwndSearch, g_exp.searchFrameRc.left + 3, g_exp.searchFrameRc.top + 6, std::max<int>(20, searchW - 6), EXP_BAR_H - 11, TRUE);
+
+    int contentH = std::max<int>(50, height - EXP_CONTENT_Y - EXP_STATUS_H - 4);
     int splitX = std::clamp<int>(g_exp.splitterX, 140, std::max<int>(140, width - 220));
     g_exp.splitterX = splitX;
 
-    int treeTotalW = std::max<int>(40, splitX - 4);
-    int listTotalW = std::max<int>(80, width - splitX - 9);
     const int thinV = 10;
     const int thinH = 10;
+    int treeInnerW = std::max<int>(40, splitX - 5);
+    int listInnerW = std::max<int>(80, width - splitX - 10);
 
-    int treeHostW = std::max<int>(20, treeTotalW - thinV);
-    int listHostW = std::max<int>(40, listTotalW - thinV);
+    int treeHostW = std::max<int>(20, treeInnerW - thinV);
+    int listHostW = std::max<int>(40, listInnerW - thinV);
     int paneHostH = std::max<int>(24, contentH - thinH);
 
-    MoveWindow(g_exp.hwndTreeHost, 4, EXP_CONTENT_Y, treeHostW, paneHostH, TRUE);
-    MoveWindow(g_exp.hwndTreeScroll, 4 + treeHostW, EXP_CONTENT_Y, thinV, paneHostH, TRUE);
-    MoveWindow(g_exp.hwndTreeHScroll, 4, EXP_CONTENT_Y + paneHostH, treeHostW, thinH, TRUE);
+    MoveWindow(g_exp.hwndTreeHost, 5, EXP_CONTENT_Y, treeHostW, paneHostH, TRUE);
+    MoveWindow(g_exp.hwndTreeScroll, 5 + treeHostW, EXP_CONTENT_Y, thinV, paneHostH, TRUE);
+    MoveWindow(g_exp.hwndTreeHScroll, 5, EXP_CONTENT_Y + paneHostH, treeHostW, thinH, TRUE);
 
     MoveWindow(g_exp.hwndListHost, splitX + 5, EXP_CONTENT_Y, listHostW, paneHostH, TRUE);
     MoveWindow(g_exp.hwndListScroll, splitX + 5 + listHostW, EXP_CONTENT_Y, thinV, paneHostH, TRUE);
@@ -1558,14 +1567,31 @@ void LayoutControls(int width, int height) {
     UpdateExplorerTooltips();
 }
 
+void FreeExplorerChromeBuffer() {
+    if (g_exp.chromeBufDC) {
+        if (g_exp.chromeBufOld) SelectObject(g_exp.chromeBufDC, g_exp.chromeBufOld);
+        DeleteDC(g_exp.chromeBufDC);
+        g_exp.chromeBufDC = nullptr;
+        g_exp.chromeBufOld = nullptr;
+    }
+    if (g_exp.chromeBufBmp) { DeleteObject(g_exp.chromeBufBmp); g_exp.chromeBufBmp = nullptr; }
+    g_exp.chromeBufW = g_exp.chromeBufH = 0;
+}
+
 void PaintExplorerChrome(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_exp.chromeBufDC || g_exp.chromeBufW != w || g_exp.chromeBufH != h) {
+        FreeExplorerChromeBuffer();
+        g_exp.chromeBufDC = CreateCompatibleDC(hdc);
+        g_exp.chromeBufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_exp.chromeBufOld = SelectObject(g_exp.chromeBufDC, g_exp.chromeBufBmp);
+        g_exp.chromeBufW = w;
+        g_exp.chromeBufH = h;
+    }
+    HDC mem = g_exp.chromeBufDC;
 
     HBRUSH bg = CreateSolidBrush(COL_BG);
     FillRect(mem, &rc, bg);
@@ -1698,18 +1724,34 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
         }
     }
 
+    HBRUSH inBr = CreateSolidBrush(COL_SURFACE);
     HPEN borderPen = CreatePen(PS_SOLID, 1, COL_BORDER);
+    HGDIOBJ ob2 = SelectObject(mem, inBr);
     HGDIOBJ op2 = SelectObject(mem, borderPen);
-    HGDIOBJ ob2 = SelectObject(mem, GetStockObject(NULL_BRUSH));
-    int contentH = std::max<int>(50, h - EXP_CONTENT_Y - EXP_STATUS_H);
+    if (g_exp.addrFrameRc.right > g_exp.addrFrameRc.left) {
+        RoundRect(mem, g_exp.addrFrameRc.left, g_exp.addrFrameRc.top, g_exp.addrFrameRc.right, g_exp.addrFrameRc.bottom, 6, 6);
+    }
+    if (g_exp.searchFrameRc.right > g_exp.searchFrameRc.left) {
+        RoundRect(mem, g_exp.searchFrameRc.left, g_exp.searchFrameRc.top, g_exp.searchFrameRc.right, g_exp.searchFrameRc.bottom, 6, 6);
+    }
+    SelectObject(mem, GetStockObject(NULL_BRUSH));
+    DeleteObject(inBr);
 
-    RECT treeCorner{g_exp.splitterX - 10, EXP_CONTENT_Y + contentH - 10, g_exp.splitterX, EXP_CONTENT_Y + contentH};
+    int contentH = std::max<int>(50, h - EXP_CONTENT_Y - EXP_STATUS_H - 4);
+    int paneBottom = EXP_CONTENT_Y + contentH;
+
+    RECT treeCorner{g_exp.splitterX - 10, paneBottom - 10, g_exp.splitterX, paneBottom};
     HBRUSH tcBr = CreateSolidBrush(COL_SURFACE);
     FillRect(mem, &treeCorner, tcBr);
     DeleteObject(tcBr);
 
-    Rectangle(mem, 3, EXP_CONTENT_Y - 1, g_exp.splitterX + 1, EXP_CONTENT_Y + contentH + 1);
-    Rectangle(mem, g_exp.splitterX + 4, EXP_CONTENT_Y - 1, w - 3, EXP_CONTENT_Y + contentH + 1);
+    RECT listCorner{w - 15, paneBottom - 10, w - 5, paneBottom};
+    HBRUSH lcBr = CreateSolidBrush(COL_BG);
+    FillRect(mem, &listCorner, lcBr);
+    DeleteObject(lcBr);
+
+    Rectangle(mem, 4, EXP_CONTENT_Y - 1, g_exp.splitterX + 1, paneBottom + 1);
+    Rectangle(mem, g_exp.splitterX + 4, EXP_CONTENT_Y - 1, w - 4, paneBottom + 1);
 
     RECT stRc{0, h - EXP_STATUS_H, w, h};
     HBRUSH stBr = CreateSolidBrush(COL_SURFACE);
@@ -1719,21 +1761,20 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
     LineTo(mem, w, h - EXP_STATUS_H);
 
     SetTextColor(mem, COL_MUTED);
-    RECT s0{10, h - EXP_STATUS_H, 160, h};
-    RECT s1{165, h - EXP_STATUS_H, 340, h};
-    RECT s2{345, h - EXP_STATUS_H, w - 12, h};
-    DrawTextW(mem, g_exp.statusLeft.c_str(), -1, &s0, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    DrawTextW(mem, g_exp.statusMid.c_str(), -1, &s1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    DrawTextW(mem, g_exp.statusRight.c_str(), -1, &s2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    int s0End = std::min<int>(160, w / 3);
+    int s1End = std::min<int>(360, (w * 2) / 3);
+    RECT s0{10, h - EXP_STATUS_H + 1, s0End, h};
+    RECT s1{s0End + 10, h - EXP_STATUS_H + 1, s1End, h};
+    RECT s2{s1End + 10, h - EXP_STATUS_H + 1, w - 10, h};
+    DrawTextW(mem, g_exp.statusLeft.c_str(), -1, &s0, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawTextW(mem, g_exp.statusMid.c_str(), -1, &s1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawTextW(mem, g_exp.statusRight.c_str(), -1, &s2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SelectObject(mem, ob2);
     SelectObject(mem, op2);
     DeleteObject(borderPen);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 LRESULT CALLBACK AddressEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2142,7 +2183,6 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_exp.showHidden = GetPrivateProfileIntW(L"ExplorerBai", L"ShowHidden", 0, ini.c_str()) != 0;
                 g_exp.splitterX = std::clamp<int>(GetPrivateProfileIntW(L"ExplorerBai", L"SplitterX", 220, ini.c_str()), 140, 480);
             }
-            if (!g_exp.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_exp.gdiplusToken, &gsi, nullptr); }
             ApplyDarkModeToWindow(hwnd);
             g_exp.hBgBrush = CreateSolidBrush(COL_BG);
             g_exp.hEditBrush = CreateSolidBrush(COL_SURFACE);
@@ -2162,9 +2202,11 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SHFILEINFOW sfi{};
             g_exp.hSysImageList = reinterpret_cast<HIMAGELIST>(SHGetFileInfoW(L"C:\\", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON));
 
-            g_exp.hwndAddress = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_ADDRESS), hInst, nullptr);
+            g_exp.hwndAddress = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_ADDRESS), hInst, nullptr);
+            SendMessageW(g_exp.hwndAddress, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 6));
             SHAutoComplete(g_exp.hwndAddress, SHACF_FILESYS_DIRS);
-            g_exp.hwndSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_SEARCH), hInst, nullptr);
+            g_exp.hwndSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_SEARCH), hInst, nullptr);
+            SendMessageW(g_exp.hwndSearch, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 6));
             SendMessageW(g_exp.hwndSearch, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Search folder..."));
 
             g_exp.origAddressProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndAddress, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(AddressEditProc)));
@@ -2484,10 +2526,10 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_exp.hSmallFont && g_exp.hSmallFont != g_exp.hFont) { DeleteObject(g_exp.hSmallFont); g_exp.hSmallFont = nullptr; }
             if (g_exp.hBgBrush) { DeleteObject(g_exp.hBgBrush); g_exp.hBgBrush = nullptr; }
             if (g_exp.hEditBrush) { DeleteObject(g_exp.hEditBrush); g_exp.hEditBrush = nullptr; }
+            FreeExplorerChromeBuffer();
             CloseExplorerContextMenu();
             CloseImageViewer();
             if (g_exp.hwndTooltip && IsWindow(g_exp.hwndTooltip)) { DestroyWindow(g_exp.hwndTooltip); g_exp.hwndTooltip = nullptr; }
-            if (g_exp.gdiplusToken) { Gdiplus::GdiplusShutdown(g_exp.gdiplusToken); g_exp.gdiplusToken = 0; }
             g_exp.allEntries.clear(); g_exp.allEntries.shrink_to_fit();
             g_exp.visibleIndices.clear(); g_exp.visibleIndices.shrink_to_fit();
             g_exp.tabs.clear();
@@ -2522,7 +2564,7 @@ void OpenExplorerAtPath(const std::wstring& path) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = ExplorerWndProc; wc.hInstance = hInst;
-        wc.hIcon = LoadAppIcon(false); wc.hIconSm = LoadAppIcon(true);
+        wc.hIcon = LoadExplorerIcon(false); wc.hIconSm = LoadExplorerIcon(true);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"ExplorerBaiMainWindow";
         RegisterClassExW(&wc);
         registered = true;

@@ -9,8 +9,8 @@ struct UpdateCheckResult {
     std::wstring latestVersion;
     std::wstring exeDownloadUrl;
     std::wstring shaDownloadUrl;
-    std::wstring errorMessage;
+    std::wstring errorText;
 };
 
 void StartAsyncUpdateCheck(HWND notifyHwnd);
-bool DownloadAndInstallUpdate(HWND parentHwnd, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub, std::wstring& outError);
+void StartAsyncUpdateInstall(HWND notifyHwnd, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub);
