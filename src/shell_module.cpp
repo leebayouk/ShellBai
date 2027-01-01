@@ -825,7 +825,7 @@ LRESULT CALLBACK SnipOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
                     wchar_t dimBuf[48]{};
                     swprintf_s(dimBuf, L"%d x %d", sw, sh);
-                    RECT tagRc{sel.left, std::max(4, sel.top - 24), sel.left + 84, std::max(26, sel.top - 2)};
+                    RECT tagRc{sel.left, std::max<LONG>(4L, sel.top - 24L), sel.left + 84L, std::max<LONG>(26L, sel.top - 2L)};
                     HBRUSH tb = CreateSolidBrush(RGB(18, 22, 30));
                     FillRect(mem, &tagRc, tb);
                     DeleteObject(tb);
@@ -874,11 +874,13 @@ LRESULT CALLBACK SnipOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_snip.dragging) {
                 ReleaseCapture();
                 g_snip.dragging = false;
+                LONG endX = static_cast<LONG>(GET_X_LPARAM(lp));
+                LONG endY = static_cast<LONG>(GET_Y_LPARAM(lp));
                 RECT sel{
-                    std::min(g_snip.startPt.x, GET_X_LPARAM(lp)),
-                    std::min(g_snip.startPt.y, GET_Y_LPARAM(lp)),
-                    std::max(g_snip.startPt.x, GET_X_LPARAM(lp)),
-                    std::max(g_snip.startPt.y, GET_Y_LPARAM(lp))
+                    std::min<LONG>(g_snip.startPt.x, endX),
+                    std::min<LONG>(g_snip.startPt.y, endY),
+                    std::max<LONG>(g_snip.startPt.x, endX),
+                    std::max<LONG>(g_snip.startPt.y, endY)
                 };
                 ShowWindow(hwnd, SW_HIDE);
                 CopySnipRectToClipboard(sel);
