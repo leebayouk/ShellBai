@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -24,7 +25,7 @@ constexpr int EXP_TAB_H = 30;
 constexpr int EXP_BAR_Y = EXP_TAB_H + 4;
 constexpr int EXP_BAR_H = 28;
 constexpr int EXP_CONTENT_Y = EXP_BAR_Y + EXP_BAR_H + 6;
-constexpr int EXP_STATUS_H = 24;
+constexpr int EXP_STATUS_H = 20;
 constexpr UINT WM_EXP_REFRESH_AFTER_OP = WM_APP + 77;
 constexpr UINT WM_EXP_SYNC_SCROLL = WM_APP + 78;
 
@@ -46,6 +47,7 @@ enum ControlId : int {
     IDM_FILE_CLOSE_TAB,
     IDM_FILE_NEW_FOLDER,
     IDM_FILE_OPEN,
+    IDM_FILE_OPEN_EXTERNAL,
     IDM_FILE_CUT,
     IDM_FILE_COPY,
     IDM_FILE_PASTE,
@@ -93,11 +95,11 @@ struct ExplorerTab {
     RECT closeRc{};
 };
 
-enum class NavBtnId { Back, Forward, Up, Refresh, NewFolder, Terminal, Hidden, Preview, NewTab };
+enum class NavBtnId { Back, Forward, Up, Refresh, NewFolder, Terminal, PowerShell, Hidden, NewTab };
 
 struct NavBtn {
     NavBtnId id;
-    const wchar_t* label;
+    const wchar_t* tip;
     RECT rc{};
     bool enabled = true;
 };
@@ -106,12 +108,15 @@ struct ExplorerState {
     HWND hwndMain = nullptr;
     HWND hwndAddress = nullptr;
     HWND hwndSearch = nullptr;
+    HWND hwndTooltip = nullptr;
     HWND hwndTreeHost = nullptr;
     HWND hwndTree = nullptr;
     HWND hwndTreeScroll = nullptr;
+    HWND hwndTreeHScroll = nullptr;
     HWND hwndListHost = nullptr;
     HWND hwndList = nullptr;
     HWND hwndListScroll = nullptr;
+    HWND hwndListHScroll = nullptr;
 
     HFONT hFont = nullptr;
     HFONT hSmallFont = nullptr;
@@ -141,19 +146,9 @@ struct ExplorerState {
     int sortColumn = 0;
     bool sortAscending = true;
     bool showHidden = false;
-    bool showPreview = true;
     int splitterX = 220;
-    int previewW = 260;
     bool draggingSplitter = false;
     ULONG_PTR gdiplusToken = 0;
-    HBITMAP hPreviewBmp = nullptr;
-    int previewImgW = 0;
-    int previewImgH = 0;
-    int previewSrcW = 0;
-    int previewSrcH = 0;
-    std::wstring previewPath;
-    std::wstring previewName;
-    std::wstring previewMeta;
 
     WNDPROC origAddressProc = nullptr;
     WNDPROC origSearchProc = nullptr;
@@ -250,86 +245,371 @@ bool IsPreviewableImageExt(const std::wstring& extLower) {
            extLower == L".tif" || extLower == L".tiff";
 }
 
-void ClearImagePreview() {
-    if (g_exp.hPreviewBmp) { DeleteObject(g_exp.hPreviewBmp); g_exp.hPreviewBmp = nullptr; }
-    g_exp.previewImgW = g_exp.previewImgH = 0;
-    g_exp.previewSrcW = g_exp.previewSrcH = 0;
-    g_exp.previewPath.clear();
-    g_exp.previewName.clear();
-    g_exp.previewMeta.clear();
+struct ViewerBtn {
+    int id;
+    const wchar_t* tip;
+    RECT rc{};
+};
+
+struct ImageViewerState {
+    HWND hwnd = nullptr;
+    HWND hwndTip = nullptr;
+    std::vector<std::wstring> folderImages;
+    int curIdx = -1;
+    std::unique_ptr<Gdiplus::Bitmap> bmp;
+    int srcW = 0;
+    int srcH = 0;
+    double zoom = 1.0;
+    bool fitMode = true;
+    int panX = 0;
+    int panY = 0;
+    bool panning = false;
+    POINT panStart{};
+    int panOrigX = 0;
+    int panOrigY = 0;
+    std::vector<ViewerBtn> btns;
+    int hoverBtn = -1;
+};
+
+ImageViewerState g_viewer;
+
+void CloseImageViewer() {
+    if (g_viewer.hwndTip && IsWindow(g_viewer.hwndTip)) { DestroyWindow(g_viewer.hwndTip); g_viewer.hwndTip = nullptr; }
+    if (g_viewer.hwnd && IsWindow(g_viewer.hwnd)) { DestroyWindow(g_viewer.hwnd); g_viewer.hwnd = nullptr; }
+    g_viewer.bmp.reset();
+    g_viewer.folderImages.clear();
+    g_viewer.folderImages.shrink_to_fit();
+    g_viewer.btns.clear();
+    g_viewer.curIdx = -1;
+    g_viewer.panning = false;
+    TrimProcessWorkingSet();
 }
 
-void UpdateImagePreviewForSelection() {
-    if (!g_exp.showPreview || !g_exp.hwndList) {
-        if (g_exp.hPreviewBmp || !g_exp.previewPath.empty()) ClearImagePreview();
-        return;
+void LoadViewerImageAt(int idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= g_viewer.folderImages.size()) return;
+    g_viewer.curIdx = idx;
+    g_viewer.bmp.reset();
+    g_viewer.srcW = g_viewer.srcH = 0;
+    g_viewer.zoom = 1.0;
+    g_viewer.fitMode = true;
+    g_viewer.panX = g_viewer.panY = 0;
+
+    const std::wstring& path = g_viewer.folderImages[static_cast<size_t>(idx)];
+    {
+        Gdiplus::Image img(path.c_str());
+        if (img.GetLastStatus() == Gdiplus::Ok) {
+            int sw = static_cast<int>(img.GetWidth());
+            int sh = static_cast<int>(img.GetHeight());
+            if (sw > 0 && sh > 0) {
+                g_viewer.srcW = sw;
+                g_viewer.srcH = sh;
+                const int maxDim = 2560;
+                double sc = (sw > maxDim || sh > maxDim) ? (static_cast<double>(maxDim) / static_cast<double>(std::max<int>(sw, sh))) : 1.0;
+                int dw = std::max<int>(1, static_cast<int>(sw * sc));
+                int dh = std::max<int>(1, static_cast<int>(sh * sc));
+                auto copy = std::make_unique<Gdiplus::Bitmap>(dw, dh, PixelFormat32bppARGB);
+                {
+                    Gdiplus::Graphics g(copy.get());
+                    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                    g.DrawImage(&img, 0, 0, dw, dh);
+                }
+                g_viewer.bmp = std::move(copy);
+            }
+        }
     }
 
-    int idx = ListView_GetNextItem(g_exp.hwndList, -1, LVNI_SELECTED);
-    if (idx < 0 || static_cast<size_t>(idx) >= g_exp.visibleIndices.size()) {
-        if (g_exp.hPreviewBmp || !g_exp.previewPath.empty()) ClearImagePreview();
-        return;
+    if (g_viewer.hwnd) {
+        std::wstring title = fs::path(path).filename().wstring();
+        if (g_viewer.srcW > 0) {
+            title += L"  (" + std::to_wstring(g_viewer.srcW) + L" x " + std::to_wstring(g_viewer.srcH) + L")";
+        }
+        SetWindowTextW(g_viewer.hwnd, title.c_str());
+        InvalidateRect(g_viewer.hwnd, nullptr, FALSE);
     }
+}
 
-    const auto& e = g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(idx)]];
-    std::wstring full = g_exp.currentPath;
-    if (!full.empty() && full.back() != L'\\') full += L'\\';
-    full += e.name;
-
-    if (full == g_exp.previewPath) return; // Already loaded
-    ClearImagePreview();
-    g_exp.previewPath = full;
-    g_exp.previewName = e.name;
-
-    if (e.isDir || !IsPreviewableImageExt(e.extLower)) {
-        g_exp.previewMeta = e.isDir ? L"Folder" : (e.sizeStr.empty() ? L"File" : e.sizeStr);
-        return;
+void LayoutViewerButtons(int w) {
+    g_viewer.btns.clear();
+    const struct { int id; const wchar_t* tip; } defs[7] = {
+        {1, L"Previous Image (Left)"},
+        {2, L"Next Image (Right)"},
+        {3, L"Zoom Out (-)"},
+        {4, L"Fit to Window (0)"},
+        {5, L"Zoom In (+)"},
+        {6, L"Rotate Right (R)"},
+        {7, L"Open Externally"},
+    };
+    const int bw = 34, bh = 28, gap = 6;
+    int totalW = 7 * bw + 6 * gap;
+    int sx = std::max<int>(8, (w - totalW) / 2);
+    for (int i = 0; i < 7; ++i) {
+        g_viewer.btns.push_back(ViewerBtn{defs[i].id, defs[i].tip, {sx + i * (bw + gap), 7, sx + i * (bw + gap) + bw, 7 + bh}});
     }
-
-    // Load via GDI+, render downscaled copy (max 512px) into HBITMAP, then immediately close the file handle!
-    Gdiplus::Image img(full.c_str());
-    if (img.GetLastStatus() != Gdiplus::Ok) {
-        g_exp.previewMeta = L"Preview unavailable";
-        return;
+    if (g_viewer.hwndTip && g_viewer.hwnd) {
+        int cnt = static_cast<int>(SendMessageW(g_viewer.hwndTip, TTM_GETTOOLCOUNT, 0, 0));
+        for (int i = cnt - 1; i >= 0; --i) {
+            TOOLINFOW ti{sizeof(ti)}; ti.hwnd = g_viewer.hwnd; ti.uId = static_cast<UINT_PTR>(i + 1);
+            SendMessageW(g_viewer.hwndTip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+        for (size_t i = 0; i < g_viewer.btns.size(); ++i) {
+            TOOLINFOW ti{sizeof(ti)};
+            ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_viewer.hwnd; ti.uId = static_cast<UINT_PTR>(i + 1);
+            ti.rect = g_viewer.btns[i].rc; ti.lpszText = const_cast<wchar_t*>(g_viewer.btns[i].tip);
+            SendMessageW(g_viewer.hwndTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
     }
-    int srcW = static_cast<int>(img.GetWidth());
-    int srcH = static_cast<int>(img.GetHeight());
-    if (srcW <= 0 || srcH <= 0) return;
+}
 
-    const int maxDim = 512;
-    double scale = 1.0;
-    if (srcW > maxDim || srcH > maxDim) {
-        scale = static_cast<double>(maxDim) / static_cast<double>(std::max<int>(srcW, srcH));
-    }
-    int dstW = std::max<int>(1, static_cast<int>(srcW * scale));
-    int dstH = std::max<int>(1, static_cast<int>(srcH * scale));
+void PaintImageViewer(HWND hwnd, HDC hdc) {
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
 
-    HDC screenDC = GetDC(nullptr);
-    HDC memDC = CreateCompatibleDC(screenDC);
-    HBITMAP hBmp = CreateCompatibleBitmap(screenDC, dstW, dstH);
-    HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP hBuf = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, hBuf);
 
-    HBRUSH bg = CreateSolidBrush(COL_BG);
-    RECT fillRc{0, 0, dstW, dstH};
-    FillRect(memDC, &fillRc, bg);
+    HBRUSH bg = CreateSolidBrush(RGB(14, 17, 23));
+    FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
+    const int barH = 42;
+    RECT topRc{0, 0, w, barH};
+    HBRUSH topBr = CreateSolidBrush(COL_SURFACE);
+    FillRect(mem, &topRc, topBr);
+    DeleteObject(topBr);
+
+    HPEN sep = CreatePen(PS_SOLID, 1, COL_BORDER);
+    HGDIOBJ oldP = SelectObject(mem, sep);
+    MoveToEx(mem, 0, barH, nullptr); LineTo(mem, w, barH);
+    SelectObject(mem, oldP); DeleteObject(sep);
+
     {
-        Gdiplus::Graphics g(memDC);
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.DrawImage(&img, 0, 0, dstW, dstH);
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        int viewTop = barH + 8;
+        int viewW = std::max<int>(16, w - 16);
+        int viewH = std::max<int>(16, h - viewTop - 8);
+        if (g_viewer.bmp) {
+            int bw = static_cast<int>(g_viewer.bmp->GetWidth());
+            int bh = static_cast<int>(g_viewer.bmp->GetHeight());
+            double fitScale = std::min<double>(static_cast<double>(viewW) / static_cast<double>(bw),
+                                               static_cast<double>(viewH) / static_cast<double>(bh));
+            double sc = g_viewer.fitMode ? std::min<double>(fitScale, 1.0) : (fitScale * g_viewer.zoom);
+            if (g_viewer.fitMode && fitScale > 1.0) sc = std::min<double>(fitScale, 2.0);
+            int dw = std::max<int>(1, static_cast<int>(bw * sc));
+            int dh = std::max<int>(1, static_cast<int>(bh * sc));
+            int dx = 8 + (viewW - dw) / 2 + g_viewer.panX;
+            int dy = viewTop + (viewH - dh) / 2 + g_viewer.panY;
+
+            g.SetClip(Gdiplus::Rect(0, barH + 1, w, h - barH - 1));
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.DrawImage(g_viewer.bmp.get(), dx, dy, dw, dh);
+            g.ResetClip();
+        } else {
+            SetBkMode(mem, TRANSPARENT);
+            SelectObject(mem, g_exp.hFont);
+            SetTextColor(mem, COL_MUTED);
+            RECT msgRc{0, barH, w, h};
+            DrawTextW(mem, L"Unable to display image.", -1, &msgRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        for (size_t i = 0; i < g_viewer.btns.size(); ++i) {
+            const auto& b = g_viewer.btns[i];
+            bool hov = (static_cast<int>(i) == g_viewer.hoverBtn);
+            HBRUSH br = CreateSolidBrush(hov ? COL_SURFACE_HOVER : COL_BG);
+            HPEN pn = CreatePen(PS_SOLID, 1, hov ? COL_ACCENT : COL_BORDER);
+            HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pn);
+            RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(br); DeleteObject(pn);
+
+            float cx = (b.rc.left + b.rc.right) * 0.5f;
+            float cy = (b.rc.top + b.rc.bottom) * 0.5f;
+            Gdiplus::Pen gp(hov ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 224, 236, 248), 1.7f);
+            gp.SetStartCap(Gdiplus::LineCapRound); gp.SetEndCap(Gdiplus::LineCapRound); gp.SetLineJoin(Gdiplus::LineJoinRound);
+
+            switch (b.id) {
+                case 1: { Gdiplus::PointF p[3] = {{cx + 2.5f, cy - 4.5f}, {cx - 2.5f, cy}, {cx + 2.5f, cy + 4.5f}}; g.DrawLines(&gp, p, 3); break; }
+                case 2: { Gdiplus::PointF p[3] = {{cx - 2.5f, cy - 4.5f}, {cx + 2.5f, cy}, {cx - 2.5f, cy + 4.5f}}; g.DrawLines(&gp, p, 3); break; }
+                case 3: g.DrawLine(&gp, cx - 5.0f, cy, cx + 5.0f, cy); break;
+                case 4:
+                    g.DrawRectangle(&gp, cx - 5.5f, cy - 4.5f, 11.0f, 9.0f);
+                    g.DrawLine(&gp, cx - 2.5f, cy, cx + 2.5f, cy);
+                    break;
+                case 5:
+                    g.DrawLine(&gp, cx - 5.0f, cy, cx + 5.0f, cy);
+                    g.DrawLine(&gp, cx, cy - 5.0f, cx, cy + 5.0f);
+                    break;
+                case 6: {
+                    g.DrawArc(&gp, cx - 5.0f, cy - 5.0f, 10.0f, 10.0f, 35.0f, 285.0f);
+                    Gdiplus::PointF h2[3] = {{cx + 1.5f, cy - 5.4f}, {cx + 4.8f, cy - 2.5f}, {cx + 1.4f, cy - 1.5f}};
+                    g.DrawLines(&gp, h2, 3);
+                    break;
+                }
+                case 7:
+                    g.DrawRectangle(&gp, cx - 5.2f, cy - 3.6f, 8.8f, 8.2f);
+                    g.DrawLine(&gp, cx - 0.5f, cy + 0.5f, cx + 5.2f, cy - 5.2f);
+                    g.DrawLine(&gp, cx + 1.8f, cy - 5.2f, cx + 5.2f, cy - 5.2f);
+                    g.DrawLine(&gp, cx + 5.2f, cy - 5.2f, cx + 5.2f, cy - 1.8f);
+                    break;
+            }
+        }
     }
 
-    SelectObject(memDC, oldBmp);
-    DeleteDC(memDC);
-    ReleaseDC(nullptr, screenDC);
+    if (!g_viewer.folderImages.empty() && g_viewer.curIdx >= 0) {
+        SetBkMode(mem, TRANSPARENT);
+        SelectObject(mem, g_exp.hSmallFont);
+        SetTextColor(mem, COL_MUTED);
+        std::wstring cnt = std::to_wstring(g_viewer.curIdx + 1) + L" / " + std::to_wstring(g_viewer.folderImages.size());
+        RECT cRc{12, 0, 120, barH};
+        DrawTextW(mem, cnt.c_str(), -1, &cRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
 
-    g_exp.hPreviewBmp = hBmp;
-    g_exp.previewImgW = dstW;
-    g_exp.previewImgH = dstH;
-    g_exp.previewSrcW = srcW;
-    g_exp.previewSrcH = srcH;
-    g_exp.previewMeta = std::to_wstring(srcW) + L" x " + std::to_wstring(srcH) + L" px  |  " + e.sizeStr;
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(hBuf);
+    DeleteDC(mem);
+}
+
+LRESULT CALLBACK ImageViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            ApplyDarkModeToWindow(hwnd);
+            g_viewer.hwndTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (g_viewer.hwndTip) SetWindowPos(g_viewer.hwndTip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            LayoutViewerButtons(rc.right);
+            return 0;
+        }
+        case WM_SIZE:
+            LayoutViewerButtons(LOWORD(lp));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: { PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps); PaintImageViewer(hwnd, hdc); EndPaint(hwnd, &ps); return 0; }
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            g_viewer.fitMode = false;
+            g_viewer.zoom = std::clamp<double>(g_viewer.zoom * (delta > 0 ? 1.18 : (1.0 / 1.18)), 0.2, 8.0);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (pt.y > 42) {
+                g_viewer.panning = true;
+                g_viewer.panStart = pt;
+                g_viewer.panOrigX = g_viewer.panX;
+                g_viewer.panOrigY = g_viewer.panY;
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (g_viewer.panning) {
+                g_viewer.panX = g_viewer.panOrigX + (pt.x - g_viewer.panStart.x);
+                g_viewer.panY = g_viewer.panOrigY + (pt.y - g_viewer.panStart.y);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            int hb = -1;
+            for (size_t i = 0; i < g_viewer.btns.size(); ++i) if (PtInRect(&g_viewer.btns[i].rc, pt)) { hb = static_cast<int>(i); break; }
+            if (hb != g_viewer.hoverBtn) { g_viewer.hoverBtn = hb; InvalidateRect(hwnd, nullptr, FALSE); }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tme);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_viewer.hoverBtn != -1) { g_viewer.hoverBtn = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        case WM_LBUTTONUP: {
+            if (g_viewer.panning) { g_viewer.panning = false; ReleaseCapture(); return 0; }
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            for (const auto& b : g_viewer.btns) {
+                if (!PtInRect(&b.rc, pt)) continue;
+                int n = static_cast<int>(g_viewer.folderImages.size());
+                if (b.id == 1 && n > 1) LoadViewerImageAt((g_viewer.curIdx - 1 + n) % n);
+                else if (b.id == 2 && n > 1) LoadViewerImageAt((g_viewer.curIdx + 1) % n);
+                else if (b.id == 3) { g_viewer.fitMode = false; g_viewer.zoom = std::max<double>(0.2, g_viewer.zoom / 1.25); InvalidateRect(hwnd, nullptr, FALSE); }
+                else if (b.id == 4) { g_viewer.fitMode = true; g_viewer.zoom = 1.0; g_viewer.panX = g_viewer.panY = 0; InvalidateRect(hwnd, nullptr, FALSE); }
+                else if (b.id == 5) { g_viewer.fitMode = false; g_viewer.zoom = std::min<double>(8.0, g_viewer.zoom * 1.25); InvalidateRect(hwnd, nullptr, FALSE); }
+                else if (b.id == 6 && g_viewer.bmp) { g_viewer.bmp->RotateFlip(Gdiplus::Rotate90FlipNone); InvalidateRect(hwnd, nullptr, FALSE); }
+                else if (b.id == 7 && g_viewer.curIdx >= 0 && static_cast<size_t>(g_viewer.curIdx) < g_viewer.folderImages.size()) {
+                    std::wstring p = g_viewer.folderImages[static_cast<size_t>(g_viewer.curIdx)];
+                    ShellExecuteW(hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            g_viewer.panning = false;
+            return 0;
+        case WM_KEYDOWN: {
+            int n = static_cast<int>(g_viewer.folderImages.size());
+            if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+            if (wp == VK_LEFT && n > 1) { LoadViewerImageAt((g_viewer.curIdx - 1 + n) % n); return 0; }
+            if (wp == VK_RIGHT && n > 1) { LoadViewerImageAt((g_viewer.curIdx + 1) % n); return 0; }
+            if (wp == '0') { g_viewer.fitMode = true; g_viewer.zoom = 1.0; g_viewer.panX = g_viewer.panY = 0; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (wp == VK_OEM_PLUS || wp == VK_ADD) { g_viewer.fitMode = false; g_viewer.zoom = std::min<double>(8.0, g_viewer.zoom * 1.25); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) { g_viewer.fitMode = false; g_viewer.zoom = std::max<double>(0.2, g_viewer.zoom / 1.25); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (wp == 'R' && g_viewer.bmp) { g_viewer.bmp->RotateFlip(Gdiplus::Rotate90FlipNone); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            break;
+        }
+        case WM_DESTROY:
+            if (g_viewer.hwndTip && IsWindow(g_viewer.hwndTip)) { DestroyWindow(g_viewer.hwndTip); g_viewer.hwndTip = nullptr; }
+            g_viewer.hwnd = nullptr;
+            g_viewer.bmp.reset();
+            g_viewer.folderImages.clear();
+            g_viewer.folderImages.shrink_to_fit();
+            g_viewer.btns.clear();
+            g_viewer.curIdx = -1;
+            TrimProcessWorkingSet();
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void OpenImageInBuiltInViewer(const std::wstring& targetPath) {
+    g_viewer.folderImages.clear();
+    int startIdx = 0;
+    for (size_t vi : g_exp.visibleIndices) {
+        const auto& e = g_exp.allEntries[vi];
+        if (!e.isDir && IsPreviewableImageExt(e.extLower)) {
+            std::wstring full = g_exp.currentPath;
+            if (!full.empty() && full.back() != L'\\') full += L'\\';
+            full += e.name;
+            if (_wcsicmp(full.c_str(), targetPath.c_str()) == 0) startIdx = static_cast<int>(g_viewer.folderImages.size());
+            g_viewer.folderImages.push_back(std::move(full));
+        }
+    }
+    if (g_viewer.folderImages.empty()) g_viewer.folderImages.push_back(targetPath);
+
+    if (!g_viewer.hwnd || !IsWindow(g_viewer.hwnd)) {
+        static bool regViewer = false;
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        if (!regViewer) {
+            WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = ImageViewerProc; wc.hInstance = hInst;
+            wc.hIcon = LoadAppIcon(false); wc.hIconSm = LoadAppIcon(true);
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"ExplorerBaiImageViewer";
+            RegisterClassExW(&wc);
+            regViewer = true;
+        }
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        int vw = std::clamp<int>(sw * 3 / 4, 680, 1280);
+        int vh = std::clamp<int>(sh * 3 / 4, 480, 860);
+        g_viewer.hwnd = CreateWindowExW(0, L"ExplorerBaiImageViewer", L"Image Viewer - ShellBai",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (sw - vw) / 2, (sh - vh) / 2, vw, vh, g_exp.hwndMain, nullptr, hInst, nullptr);
+    }
+    if (g_viewer.hwnd) {
+        LoadViewerImageAt(startIdx);
+        ForceWindowToForeground(g_viewer.hwnd);
+    }
 }
 
 void UpdateStatusBar() {
@@ -352,7 +632,6 @@ void UpdateStatusBar() {
         }
         if (hasFile) g_exp.statusRight = FormatSize(totalSelBytes);
     }
-    UpdateImagePreviewForSelection();
     if (g_exp.hwndMain) InvalidateRect(g_exp.hwndMain, nullptr, FALSE);
 }
 
@@ -437,7 +716,6 @@ bool LoadDirectory(const std::wstring& path, bool recordHistory = true) {
         FindClose(hFind);
     }
 
-    ClearImagePreview();
     g_exp.allEntries.swap(entries);
     entries.clear(); entries.shrink_to_fit();
 
@@ -799,6 +1077,7 @@ void OpenSelectedItem() {
     if (!full.empty() && full.back() != L'\\') full += L'\\';
     full += e.name;
     if (e.isDir) LoadDirectory(full, true);
+    else if (IsPreviewableImageExt(e.extLower)) OpenImageInBuiltInViewer(full);
     else LaunchExplorerAsync(full, L"", g_exp.currentPath);
 }
 
@@ -957,58 +1236,65 @@ void PopulateNavigationTree() {
 struct ThinScrollData {
     HWND target = nullptr;
     bool isList = false;
+    bool isHorizontal = false;
     bool hovered = false;
     bool dragging = false;
-    int dragOffsetY = 0;
-    int thumbTop = 0;
-    int thumbH = 0;
+    int dragOffset = 0;
+    int thumbStart = 0;
+    int thumbLen = 0;
 };
 
 ThinScrollData g_listScrollData;
+ThinScrollData g_listHScrollData;
 ThinScrollData g_treeScrollData;
+ThinScrollData g_treeHScrollData;
 
 void SyncThinScrollbars() {
     int sbW = GetSystemMetrics(SM_CXVSCROLL);
     int sbH = GetSystemMetrics(SM_CYHSCROLL);
-    if (g_exp.hwndListHost && g_exp.hwndList) {
-        RECT hr{}; GetClientRect(g_exp.hwndListHost, &hr);
-        SCROLLINFO si{sizeof(si), SIF_ALL};
-        bool siNeedsV = GetScrollInfo(g_exp.hwndList, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin);
-        bool hasV = ((GetWindowLongPtrW(g_exp.hwndList, GWL_STYLE) & WS_VSCROLL) != 0) || siNeedsV;
-        bool hasH = (GetWindowLongPtrW(g_exp.hwndList, GWL_STYLE) & WS_HSCROLL) != 0;
-        MoveWindow(g_exp.hwndList, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom + (hasH ? sbH : 0), TRUE);
-        if (g_exp.hwndListScroll) InvalidateRect(g_exp.hwndListScroll, nullptr, FALSE);
-    }
-    if (g_exp.hwndTreeHost && g_exp.hwndTree) {
-        RECT hr{}; GetClientRect(g_exp.hwndTreeHost, &hr);
-        SCROLLINFO si{sizeof(si), SIF_ALL};
-        bool siNeedsV = GetScrollInfo(g_exp.hwndTree, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin);
-        bool hasV = ((GetWindowLongPtrW(g_exp.hwndTree, GWL_STYLE) & WS_VSCROLL) != 0) || siNeedsV;
-        bool hasH = (GetWindowLongPtrW(g_exp.hwndTree, GWL_STYLE) & WS_HSCROLL) != 0;
-        MoveWindow(g_exp.hwndTree, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom + (hasH ? sbH : 0), TRUE);
-        if (g_exp.hwndTreeScroll) InvalidateRect(g_exp.hwndTreeScroll, nullptr, FALSE);
-    }
+    auto syncPane = [&](HWND host, HWND ctrl, HWND vScroll, HWND hScroll) {
+        if (!host || !ctrl) return;
+        RECT hr{}; GetClientRect(host, &hr);
+        SCROLLINFO siv{sizeof(siv), SIF_ALL}, sih{sizeof(sih), SIF_ALL};
+        bool siV = GetScrollInfo(ctrl, SB_VERT, &siv) && siv.nMax > siv.nMin && static_cast<int>(siv.nPage) <= (siv.nMax - siv.nMin);
+        bool siH = GetScrollInfo(ctrl, SB_HORZ, &sih) && sih.nMax > sih.nMin && static_cast<int>(sih.nPage) <= (sih.nMax - sih.nMin);
+        LONG_PTR st = GetWindowLongPtrW(ctrl, GWL_STYLE);
+        bool hasV = ((st & WS_VSCROLL) != 0) || siV;
+        bool hasH = ((st & WS_HSCROLL) != 0) || siH;
+        MoveWindow(ctrl, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom + (hasH ? sbH : 0), TRUE);
+        if (vScroll) InvalidateRect(vScroll, nullptr, FALSE);
+        if (hScroll) InvalidateRect(hScroll, nullptr, FALSE);
+    };
+    syncPane(g_exp.hwndListHost, g_exp.hwndList, g_exp.hwndListScroll, g_exp.hwndListHScroll);
+    syncPane(g_exp.hwndTreeHost, g_exp.hwndTree, g_exp.hwndTreeScroll, g_exp.hwndTreeHScroll);
 }
 
 void ScrollTargetToPos(ThinScrollData* d, int newPos) {
     if (!d || !d->target) return;
+    int bar = d->isHorizontal ? SB_HORZ : SB_VERT;
     SCROLLINFO si{sizeof(si), SIF_ALL};
-    if (!GetScrollInfo(d->target, SB_VERT, &si)) return;
+    if (!GetScrollInfo(d->target, bar, &si)) return;
     int maxPos = std::max<int>(si.nMin, si.nMax - static_cast<int>(si.nPage) + 1);
     newPos = std::clamp<int>(newPos, si.nMin, maxPos);
 
     if (d->isList) {
-        int curTop = ListView_GetTopIndex(d->target);
-        if (newPos != curTop) {
-            RECT itemRc{};
-            int rowH = 20;
-            if (ListView_GetItemRect(d->target, curTop, &itemRc, LVIR_BOUNDS) && (itemRc.bottom - itemRc.top) > 0) {
-                rowH = itemRc.bottom - itemRc.top;
+        if (d->isHorizontal) {
+            int dx = newPos - si.nPos;
+            if (dx != 0) ListView_Scroll(d->target, dx, 0);
+        } else {
+            int curTop = ListView_GetTopIndex(d->target);
+            if (newPos != curTop) {
+                RECT itemRc{};
+                int rowH = 20;
+                if (ListView_GetItemRect(d->target, curTop, &itemRc, LVIR_BOUNDS) && (itemRc.bottom - itemRc.top) > 0) {
+                    rowH = itemRc.bottom - itemRc.top;
+                }
+                ListView_Scroll(d->target, 0, (newPos - curTop) * rowH);
             }
-            ListView_Scroll(d->target, 0, (newPos - curTop) * rowH);
         }
     } else {
-        SendMessageW(d->target, WM_VSCROLL, MAKEWPARAM(SB_THUMBPOSITION, static_cast<WORD>(std::min<int>(newPos, 65535))), 0);
+        UINT msg = d->isHorizontal ? WM_HSCROLL : WM_VSCROLL;
+        SendMessageW(d->target, msg, MAKEWPARAM(SB_THUMBPOSITION, static_cast<WORD>(std::min<int>(newPos, 65535))), 0);
     }
 }
 
@@ -1027,36 +1313,42 @@ LRESULT CALLBACK ThinScrollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FillRect(hdc, &rc, bg);
             DeleteObject(bg);
 
-            if (d && d->target && h > 8) {
+            int trackLen = (d && d->isHorizontal) ? w : h;
+            if (d && d->target && trackLen > 12) {
                 SCROLLINFO si{sizeof(si), SIF_ALL};
-                if (GetScrollInfo(d->target, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin)) {
+                int bar = d->isHorizontal ? SB_HORZ : SB_VERT;
+                if (GetScrollInfo(d->target, bar, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin)) {
                     int range = (si.nMax - si.nMin) + 1;
                     int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
-                    int maxThumb = std::max<int>(28, std::min<int>(108, (h - 4) / 2));
-                    int thumbH = std::clamp<int>((static_cast<int>(si.nPage) * (h - 4)) / std::max<int>(1, range), 28, maxThumb);
-                    int trackSpan = std::max<int>(1, (h - 4) - thumbH);
+                    int maxThumb = std::max<int>(28, std::min<int>(112, (trackLen - 4) / 2));
+                    int thumbLen = std::clamp<int>((static_cast<int>(si.nPage) * (trackLen - 4)) / std::max<int>(1, range), 28, maxThumb);
+                    int trackSpan = std::max<int>(1, (trackLen - 4) - thumbLen);
                     int pos = std::clamp<int>(si.nPos - si.nMin, 0, maxTop);
-                    int thumbY = 2 + (pos * trackSpan) / maxTop;
-                    d->thumbTop = thumbY;
-                    d->thumbH = thumbH;
+                    int thumbPos = 2 + (pos * trackSpan) / maxTop;
+                    d->thumbStart = thumbPos;
+                    d->thumbLen = thumbLen;
 
-                    int barW = (d->hovered || d->dragging) ? 6 : 4;
-                    int barX = (w - barW) / 2;
+                    int thick = (d->hovered || d->dragging) ? 6 : 4;
+                    float x = d->isHorizontal ? static_cast<float>(thumbPos) : static_cast<float>((w - thick) / 2);
+                    float y = d->isHorizontal ? static_cast<float>((h - thick) / 2) : static_cast<float>(thumbPos);
+                    float bw = d->isHorizontal ? static_cast<float>(thumbLen) : static_cast<float>(thick);
+                    float bh = d->isHorizontal ? static_cast<float>(thick) : static_cast<float>(thumbLen);
+                    float r = thick * 0.5f;
+
                     Gdiplus::Graphics g(hdc);
                     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                     Gdiplus::Color col = d->dragging ? Gdiplus::Color(255, 0, 198, 248)
                                        : (d->hovered ? Gdiplus::Color(255, 118, 136, 162) : Gdiplus::Color(255, 68, 80, 100));
                     Gdiplus::SolidBrush br(col);
-                    float r = barW * 0.5f;
                     Gdiplus::GraphicsPath gp;
-                    gp.AddArc(static_cast<float>(barX), static_cast<float>(thumbY), r * 2.0f, r * 2.0f, 180.0f, 90.0f);
-                    gp.AddArc(static_cast<float>(barX + barW) - r * 2.0f, static_cast<float>(thumbY), r * 2.0f, r * 2.0f, 270.0f, 90.0f);
-                    gp.AddArc(static_cast<float>(barX + barW) - r * 2.0f, static_cast<float>(thumbY + thumbH) - r * 2.0f, r * 2.0f, r * 2.0f, 0.0f, 90.0f);
-                    gp.AddArc(static_cast<float>(barX), static_cast<float>(thumbY + thumbH) - r * 2.0f, r * 2.0f, r * 2.0f, 90.0f, 90.0f);
+                    gp.AddArc(x, y, r * 2.0f, r * 2.0f, 180.0f, 90.0f);
+                    gp.AddArc(x + bw - r * 2.0f, y, r * 2.0f, r * 2.0f, 270.0f, 90.0f);
+                    gp.AddArc(x + bw - r * 2.0f, y + bh - r * 2.0f, r * 2.0f, r * 2.0f, 0.0f, 90.0f);
+                    gp.AddArc(x, y + bh - r * 2.0f, r * 2.0f, r * 2.0f, 90.0f, 90.0f);
                     gp.CloseFigure();
                     g.FillPath(&br, &gp);
                 } else {
-                    d->thumbH = 0;
+                    d->thumbLen = 0;
                 }
             }
             EndPaint(hwnd, &ps);
@@ -1064,15 +1356,17 @@ LRESULT CALLBACK ThinScrollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEMOVE:
             if (d) {
-                if (d->dragging && d->target && d->thumbH > 0) {
+                if (d->dragging && d->target && d->thumbLen > 0) {
                     RECT rc{}; GetClientRect(hwnd, &rc);
+                    int bar = d->isHorizontal ? SB_HORZ : SB_VERT;
                     SCROLLINFO si{sizeof(si), SIF_ALL};
-                    if (GetScrollInfo(d->target, SB_VERT, &si)) {
+                    if (GetScrollInfo(d->target, bar, &si)) {
+                        int trackLen = d->isHorizontal ? rc.right : rc.bottom;
                         int range = (si.nMax - si.nMin) + 1;
                         int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
-                        int trackSpan = std::max<int>(1, (rc.bottom - 4) - d->thumbH);
-                        int y = GET_Y_LPARAM(lp) - d->dragOffsetY - 2;
-                        int newPos = si.nMin + (std::clamp<int>(y, 0, trackSpan) * maxTop) / trackSpan;
+                        int trackSpan = std::max<int>(1, (trackLen - 4) - d->thumbLen);
+                        int cur = (d->isHorizontal ? GET_X_LPARAM(lp) : GET_Y_LPARAM(lp)) - d->dragOffset - 2;
+                        int newPos = si.nMin + (std::clamp<int>(cur, 0, trackSpan) * maxTop) / trackSpan;
                         ScrollTargetToPos(d, newPos);
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
@@ -1086,22 +1380,24 @@ LRESULT CALLBACK ThinScrollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (d && d->hovered && !d->dragging) { d->hovered = false; InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         case WM_LBUTTONDOWN:
-            if (d && d->target && d->thumbH > 0) {
-                int y = GET_Y_LPARAM(lp);
-                if (y >= d->thumbTop && y <= d->thumbTop + d->thumbH) {
+            if (d && d->target && d->thumbLen > 0) {
+                int pos = d->isHorizontal ? GET_X_LPARAM(lp) : GET_Y_LPARAM(lp);
+                if (pos >= d->thumbStart && pos <= d->thumbStart + d->thumbLen) {
                     d->dragging = true;
-                    d->dragOffsetY = y - d->thumbTop;
+                    d->dragOffset = pos - d->thumbStart;
                     SetCapture(hwnd);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 } else {
                     RECT rc{}; GetClientRect(hwnd, &rc);
+                    int bar = d->isHorizontal ? SB_HORZ : SB_VERT;
                     SCROLLINFO si{sizeof(si), SIF_ALL};
-                    if (GetScrollInfo(d->target, SB_VERT, &si)) {
+                    if (GetScrollInfo(d->target, bar, &si)) {
+                        int trackLen = d->isHorizontal ? rc.right : rc.bottom;
                         int range = (si.nMax - si.nMin) + 1;
                         int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
-                        int trackSpan = std::max<int>(1, (rc.bottom - 4) - d->thumbH);
-                        int targetY = std::clamp<int>(y - d->thumbH / 2 - 2, 0, trackSpan);
-                        ScrollTargetToPos(d, si.nMin + (targetY * maxTop) / trackSpan);
+                        int trackSpan = std::max<int>(1, (trackLen - 4) - d->thumbLen);
+                        int targetP = std::clamp<int>(pos - d->thumbLen / 2 - 2, 0, trackSpan);
+                        ScrollTargetToPos(d, si.nMin + (targetP * maxTop) / trackSpan);
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 }
@@ -1119,7 +1415,15 @@ LRESULT CALLBACK ThinScrollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_MOUSEWHEEL:
             if (d && d->target) {
-                SendMessageW(d->target, WM_MOUSEWHEEL, wp, lp);
+                if (d->isHorizontal) {
+                    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    SCROLLINFO si{sizeof(si), SIF_ALL};
+                    if (GetScrollInfo(d->target, SB_HORZ, &si)) {
+                        ScrollTargetToPos(d, si.nPos + (delta > 0 ? -48 : 48));
+                    }
+                } else {
+                    SendMessageW(d->target, WM_MOUSEWHEEL, wp, lp);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -1138,24 +1442,47 @@ LRESULT CALLBACK ClipHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK ListScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT res = CallWindowProcW(g_exp.origListProc, hwnd, msg, wp, lp);
-    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE || msg == LVM_SCROLL || msg == LVM_SETITEMCOUNT) {
+    if (msg == WM_VSCROLL || msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE || msg == LVM_SCROLL || msg == LVM_SETITEMCOUNT || msg == LVM_SETCOLUMNWIDTH) {
         if (g_exp.hwndListScroll) InvalidateRect(g_exp.hwndListScroll, nullptr, FALSE);
+        if (g_exp.hwndListHScroll) InvalidateRect(g_exp.hwndListHScroll, nullptr, FALSE);
+    }
+    if (msg == WM_NOTIFY && lp) {
+        const auto* hdr = reinterpret_cast<const NMHDR*>(lp);
+        if (hdr->code == HDN_ITEMCHANGEDW || hdr->code == HDN_ENDTRACKW) {
+            if (g_exp.hwndMain) PostMessageW(g_exp.hwndMain, WM_EXP_SYNC_SCROLL, 0, 0);
+        }
     }
     return res;
 }
 
 LRESULT CALLBACK TreeScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT res = CallWindowProcW(g_exp.origTreeProc, hwnd, msg, wp, lp);
-    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE) {
+    if (msg == WM_VSCROLL || msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE) {
         if (g_exp.hwndTreeScroll) InvalidateRect(g_exp.hwndTreeScroll, nullptr, FALSE);
+        if (g_exp.hwndTreeHScroll) InvalidateRect(g_exp.hwndTreeHScroll, nullptr, FALSE);
     }
     return res;
+}
+
+void UpdateExplorerTooltips() {
+    if (!g_exp.hwndTooltip || !g_exp.hwndMain) return;
+    int cnt = static_cast<int>(SendMessageW(g_exp.hwndTooltip, TTM_GETTOOLCOUNT, 0, 0));
+    for (int i = cnt - 1; i >= 0; --i) {
+        TOOLINFOW ti{sizeof(ti)}; ti.hwnd = g_exp.hwndMain; ti.uId = static_cast<UINT_PTR>(i + 1);
+        SendMessageW(g_exp.hwndTooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    for (size_t i = 0; i < g_exp.navBtns.size(); ++i) {
+        if (!g_exp.navBtns[i].tip || !g_exp.navBtns[i].tip[0]) continue;
+        TOOLINFOW ti{sizeof(ti)};
+        ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_exp.hwndMain; ti.uId = static_cast<UINT_PTR>(i + 1);
+        ti.rect = g_exp.navBtns[i].rc; ti.lpszText = const_cast<wchar_t*>(g_exp.navBtns[i].tip);
+        SendMessageW(g_exp.hwndTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
 }
 
 void LayoutControls(int width, int height) {
     if (width <= 0 || height <= 0) return;
 
-    // Layout custom dark tabs
     int tx = 6;
     int tabW = std::clamp<int>((width - 56) / std::max<int>(1, static_cast<int>(g_exp.tabs.size())), 96, 184);
     for (auto& t : g_exp.tabs) {
@@ -1164,61 +1491,59 @@ void LayoutControls(int width, int height) {
         tx += tabW + 4;
     }
 
-    // Custom dark nav/command buttons
     g_exp.navBtns.clear();
-    g_exp.navBtns.push_back(NavBtn{NavBtnId::NewTab, L"+", {tx, 4, tx + 26, EXP_TAB_H - 2}, true});
+    g_exp.navBtns.push_back(NavBtn{NavBtnId::NewTab, L"New Tab (Ctrl+T)", {tx, 4, tx + 26, EXP_TAB_H - 2}, true});
 
     int x = 6;
-    auto addNav = [&](NavBtnId id, const wchar_t* lbl, int bw) {
-        g_exp.navBtns.push_back(NavBtn{id, lbl, {x, EXP_BAR_Y, x + bw, EXP_BAR_Y + EXP_BAR_H}, true});
+    auto addNav = [&](NavBtnId id, const wchar_t* tip, int bw) {
+        g_exp.navBtns.push_back(NavBtn{id, tip, {x, EXP_BAR_Y, x + bw, EXP_BAR_Y + EXP_BAR_H}, true});
         x += bw + 4;
     };
-    addNav(NavBtnId::Back, L"", 30);
-    addNav(NavBtnId::Forward, L"", 30);
-    addNav(NavBtnId::Up, L"", 30);
-    addNav(NavBtnId::Refresh, L"", 30);
+    addNav(NavBtnId::Back, L"Back (Alt+Left)", 30);
+    addNav(NavBtnId::Forward, L"Forward (Alt+Right)", 30);
+    addNav(NavBtnId::Up, L"Up One Level (Alt+Up)", 30);
+    addNav(NavBtnId::Refresh, L"Refresh (F5)", 30);
     x += 4;
 
-    // Right-aligned action pills (+ Folder, Terminal, Hidden, Preview)
-    const int wNewDir = 68, wTerm = 66, wHid = 66, wPrev = 74;
-    int rightTotalW = wNewDir + wTerm + wHid + wPrev + 16;
-    int rx = std::max<int>(x + 220, width - rightTotalW - 6);
-    auto addRight = [&](NavBtnId id, const wchar_t* lbl, int bw) {
-        g_exp.navBtns.push_back(NavBtn{id, lbl, {rx, EXP_BAR_Y, rx + bw, EXP_BAR_Y + EXP_BAR_H}, true});
-        rx += bw + 4;
+    const int iconBtnW = 30;
+    int rightTotalW = 4 * iconBtnW + 3 * 4;
+    int rx = std::max<int>(x + 180, width - rightTotalW - 6);
+    auto addRight = [&](NavBtnId id, const wchar_t* tip) {
+        g_exp.navBtns.push_back(NavBtn{id, tip, {rx, EXP_BAR_Y, rx + iconBtnW, EXP_BAR_Y + EXP_BAR_H}, true});
+        rx += iconBtnW + 4;
     };
-    addRight(NavBtnId::NewFolder, L"+ Folder", wNewDir);
-    addRight(NavBtnId::Terminal, L"Terminal", wTerm);
-    addRight(NavBtnId::Hidden, g_exp.showHidden ? L"Hidden:On" : L"Hidden", wHid);
-    addRight(NavBtnId::Preview, g_exp.showPreview ? L"Preview:On" : L"Preview", wPrev);
+    addRight(NavBtnId::NewFolder, L"New Folder (Ctrl+Shift+N)");
+    addRight(NavBtnId::Terminal, L"Open Command Prompt");
+    addRight(NavBtnId::PowerShell, L"Open PowerShell (Ctrl+Shift+P)");
+    addRight(NavBtnId::Hidden, g_exp.showHidden ? L"Hide Hidden Files (Ctrl+H)" : L"Show Hidden Files (Ctrl+H)");
 
-    int avail = std::max<int>(180, (width - rightTotalW - 14) - x);
-    int searchW = std::clamp<int>(avail / 4, 110, 190);
+    int avail = std::max<int>(160, (width - rightTotalW - 14) - x);
+    int searchW = std::clamp<int>(avail / 4, 110, 195);
     int addressW = std::max<int>(110, avail - searchW - 8);
 
     MoveWindow(g_exp.hwndAddress, x, EXP_BAR_Y + 2, addressW, EXP_BAR_H - 4, TRUE);
     MoveWindow(g_exp.hwndSearch, x + addressW + 8, EXP_BAR_Y + 2, searchW, EXP_BAR_H - 4, TRUE);
 
     int contentH = std::max<int>(50, height - EXP_CONTENT_Y - EXP_STATUS_H);
-    bool showPane = g_exp.showPreview && (width >= 680);
-    int paneW = showPane ? std::clamp<int>(width / 4, 220, 320) : 0;
-    g_exp.previewW = paneW;
-
-    int splitX = std::clamp<int>(g_exp.splitterX, 140, std::max<int>(140, width - paneW - 220));
+    int splitX = std::clamp<int>(g_exp.splitterX, 140, std::max<int>(140, width - 220));
     g_exp.splitterX = splitX;
 
     int treeTotalW = std::max<int>(40, splitX - 4);
-    int listTotalW = std::max<int>(80, width - splitX - paneW - (showPane ? 14 : 9));
-    const int thinW = 10;
+    int listTotalW = std::max<int>(80, width - splitX - 9);
+    const int thinV = 10;
+    const int thinH = 10;
 
-    int treeHostW = std::max<int>(20, treeTotalW - thinW);
-    int listHostW = std::max<int>(40, listTotalW - thinW);
+    int treeHostW = std::max<int>(20, treeTotalW - thinV);
+    int listHostW = std::max<int>(40, listTotalW - thinV);
+    int paneHostH = std::max<int>(24, contentH - thinH);
 
-    MoveWindow(g_exp.hwndTreeHost, 4, EXP_CONTENT_Y, treeHostW, contentH, TRUE);
-    MoveWindow(g_exp.hwndTreeScroll, 4 + treeHostW, EXP_CONTENT_Y, thinW, contentH, TRUE);
+    MoveWindow(g_exp.hwndTreeHost, 4, EXP_CONTENT_Y, treeHostW, paneHostH, TRUE);
+    MoveWindow(g_exp.hwndTreeScroll, 4 + treeHostW, EXP_CONTENT_Y, thinV, paneHostH, TRUE);
+    MoveWindow(g_exp.hwndTreeHScroll, 4, EXP_CONTENT_Y + paneHostH, treeHostW, thinH, TRUE);
 
-    MoveWindow(g_exp.hwndListHost, splitX + 5, EXP_CONTENT_Y, listHostW, contentH, TRUE);
-    MoveWindow(g_exp.hwndListScroll, splitX + 5 + listHostW, EXP_CONTENT_Y, thinW, contentH, TRUE);
+    MoveWindow(g_exp.hwndListHost, splitX + 5, EXP_CONTENT_Y, listHostW, paneHostH, TRUE);
+    MoveWindow(g_exp.hwndListScroll, splitX + 5 + listHostW, EXP_CONTENT_Y, thinV, paneHostH, TRUE);
+    MoveWindow(g_exp.hwndListHScroll, splitX + 5, EXP_CONTENT_Y + paneHostH, listHostW, thinH, TRUE);
 
     if (g_exp.hwndList) {
         int c1 = ListView_GetColumnWidth(g_exp.hwndList, 1);
@@ -1230,6 +1555,7 @@ void LayoutControls(int width, int height) {
 
     SyncThinScrollbars();
     UpdateNavStates();
+    UpdateExplorerTooltips();
 }
 
 void PaintExplorerChrome(HWND hwnd, HDC hdc) {
@@ -1248,46 +1574,48 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_exp.hSmallFont);
 
-    // Draw custom dark tabs
-    for (size_t i = 0; i < g_exp.tabs.size(); ++i) {
-        const auto& t = g_exp.tabs[i];
-        bool active = (static_cast<int>(i) == g_exp.activeTab);
-        bool hov = (static_cast<int>(i) == g_exp.hoverTab);
-        HBRUSH tb = CreateSolidBrush(active ? COL_SURFACE : (hov ? COL_SURFACE_HOVER : COL_BG));
-        HPEN tp = CreatePen(PS_SOLID, 1, active ? COL_BORDER : COL_BG);
-        HGDIOBJ ob = SelectObject(mem, tb), op = SelectObject(mem, tp);
-        RoundRect(mem, t.rc.left, t.rc.top, t.rc.right, t.rc.bottom, 6, 6);
-        SelectObject(mem, ob); SelectObject(mem, op);
-        DeleteObject(tb); DeleteObject(tp);
-
-        if (active) {
-            HBRUSH ac = CreateSolidBrush(COL_ACCENT);
-            RECT line{t.rc.left + 8, t.rc.bottom - 2, t.rc.right - 8, t.rc.bottom};
-            FillRect(mem, &line, ac);
-            DeleteObject(ac);
-        }
-
-        SetTextColor(mem, active ? COL_TEXT : COL_MUTED);
-        RECT txtRc{t.rc.left + 8, t.rc.top, t.closeRc.left - 2, t.rc.bottom};
-        DrawTextW(mem, t.label.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        if (g_exp.tabs.size() > 1) {
-            RECT xRc = t.closeRc;
-            DrawTextW(mem, L"x", -1, &xRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        }
-    }
-
-    // Draw custom dark nav & toolbar buttons with smooth GDI+ vector glyphs
     {
         Gdiplus::Graphics g(mem);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
+        for (size_t i = 0; i < g_exp.tabs.size(); ++i) {
+            const auto& t = g_exp.tabs[i];
+            bool active = (static_cast<int>(i) == g_exp.activeTab);
+            bool hov = (static_cast<int>(i) == g_exp.hoverTab);
+            HBRUSH tb = CreateSolidBrush(active ? COL_SURFACE : (hov ? COL_SURFACE_HOVER : COL_BG));
+            HPEN tp = CreatePen(PS_SOLID, 1, active ? COL_BORDER : COL_BG);
+            HGDIOBJ ob = SelectObject(mem, tb), op = SelectObject(mem, tp);
+            RoundRect(mem, t.rc.left, t.rc.top, t.rc.right, t.rc.bottom, 6, 6);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(tb); DeleteObject(tp);
+
+            if (active) {
+                HBRUSH ac = CreateSolidBrush(COL_ACCENT);
+                RECT line{t.rc.left + 8, t.rc.bottom - 2, t.rc.right - 8, t.rc.bottom};
+                FillRect(mem, &line, ac);
+                DeleteObject(ac);
+            }
+
+            SetTextColor(mem, active ? COL_TEXT : COL_MUTED);
+            RECT txtRc{t.rc.left + 8, t.rc.top, t.closeRc.left - 2, t.rc.bottom};
+            DrawTextW(mem, t.label.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (g_exp.tabs.size() > 1) {
+                float xcx = (t.closeRc.left + t.closeRc.right) * 0.5f;
+                float xcy = (t.closeRc.top + t.closeRc.bottom) * 0.5f;
+                Gdiplus::Pen xp(active ? Gdiplus::Color(255, 196, 210, 226) : Gdiplus::Color(255, 132, 146, 166), 1.4f);
+                xp.SetStartCap(Gdiplus::LineCapRound); xp.SetEndCap(Gdiplus::LineCapRound);
+                g.DrawLine(&xp, xcx - 3.0f, xcy - 3.0f, xcx + 3.0f, xcy + 3.0f);
+                g.DrawLine(&xp, xcx + 3.0f, xcy - 3.0f, xcx - 3.0f, xcy + 3.0f);
+            }
+        }
+
         for (size_t i = 0; i < g_exp.navBtns.size(); ++i) {
             const auto& b = g_exp.navBtns[i];
             bool hov = (static_cast<int>(i) == g_exp.hoverNav) && b.enabled;
-            bool activeToggle = (b.id == NavBtnId::Hidden && g_exp.showHidden) || (b.id == NavBtnId::Preview && g_exp.showPreview);
+            bool activeToggle = (b.id == NavBtnId::Hidden && g_exp.showHidden);
             HBRUSH br = CreateSolidBrush(hov ? COL_SURFACE_HOVER : (activeToggle ? RGB(26, 48, 66) : COL_SURFACE));
-            HPEN pen = CreatePen(PS_SOLID, 1, activeToggle ? COL_ACCENT : COL_BORDER);
+            HPEN pen = CreatePen(PS_SOLID, 1, activeToggle ? COL_ACCENT : (hov ? RGB(68, 84, 108) : COL_BORDER));
             HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
             RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
             SelectObject(mem, ob); SelectObject(mem, op);
@@ -1295,99 +1623,94 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
 
             float cx = (b.rc.left + b.rc.right) * 0.5f;
             float cy = (b.rc.top + b.rc.bottom) * 0.5f;
-            Gdiplus::Color col = b.enabled ? Gdiplus::Color(255, 224, 236, 248) : Gdiplus::Color(255, 92, 102, 118);
-            Gdiplus::Pen gp(col, 1.7f);
+            Gdiplus::Color col = b.enabled ? (hov ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 224, 236, 248))
+                                           : Gdiplus::Color(255, 92, 102, 118);
+            Gdiplus::Pen gp(col, 1.65f);
             gp.SetStartCap(Gdiplus::LineCapRound); gp.SetEndCap(Gdiplus::LineCapRound); gp.SetLineJoin(Gdiplus::LineJoinRound);
 
-            if (b.id == NavBtnId::Back) {
-                Gdiplus::PointF pts[3] = {{cx + 2.5f, cy - 4.5f}, {cx - 2.5f, cy}, {cx + 2.5f, cy + 4.5f}};
-                g.DrawLines(&gp, pts, 3);
-            } else if (b.id == NavBtnId::Forward) {
-                Gdiplus::PointF pts[3] = {{cx - 2.5f, cy - 4.5f}, {cx + 2.5f, cy}, {cx - 2.5f, cy + 4.5f}};
-                g.DrawLines(&gp, pts, 3);
-            } else if (b.id == NavBtnId::Up) {
-                Gdiplus::PointF pts[3] = {{cx - 4.5f, cy + 1.5f}, {cx, cy - 3.5f}, {cx + 4.5f, cy + 1.5f}};
-                g.DrawLines(&gp, pts, 3);
-                g.DrawLine(&gp, cx, cy - 3.0f, cx, cy + 5.0f);
-            } else if (b.id == NavBtnId::Refresh) {
-                g.DrawArc(&gp, cx - 5.2f, cy - 5.2f, 10.4f, 10.4f, 35.0f, 285.0f);
-                Gdiplus::PointF head[3] = {{cx + 1.6f, cy - 5.6f}, {cx + 5.0f, cy - 2.6f}, {cx + 1.4f, cy - 1.6f}};
-                g.DrawLines(&gp, head, 3);
-            } else {
-                SetTextColor(mem, b.enabled ? (activeToggle ? COL_ACCENT : COL_TEXT) : RGB(90, 100, 115));
-                RECT tr = b.rc;
-                DrawTextW(mem, b.label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            switch (b.id) {
+                case NavBtnId::NewTab:
+                    g.DrawLine(&gp, cx - 4.2f, cy, cx + 4.2f, cy);
+                    g.DrawLine(&gp, cx, cy - 4.2f, cx, cy + 4.2f);
+                    break;
+                case NavBtnId::Back: {
+                    Gdiplus::PointF pts[3] = {{cx + 2.5f, cy - 4.5f}, {cx - 2.5f, cy}, {cx + 2.5f, cy + 4.5f}};
+                    g.DrawLines(&gp, pts, 3);
+                    break;
+                }
+                case NavBtnId::Forward: {
+                    Gdiplus::PointF pts[3] = {{cx - 2.5f, cy - 4.5f}, {cx + 2.5f, cy}, {cx - 2.5f, cy + 4.5f}};
+                    g.DrawLines(&gp, pts, 3);
+                    break;
+                }
+                case NavBtnId::Up: {
+                    Gdiplus::PointF pts[3] = {{cx - 4.5f, cy + 1.2f}, {cx, cy - 3.6f}, {cx + 4.5f, cy + 1.2f}};
+                    g.DrawLines(&gp, pts, 3);
+                    g.DrawLine(&gp, cx, cy - 3.0f, cx, cy + 4.8f);
+                    break;
+                }
+                case NavBtnId::Refresh: {
+                    g.DrawArc(&gp, cx - 5.0f, cy - 5.0f, 10.0f, 10.0f, 35.0f, 285.0f);
+                    Gdiplus::PointF head[3] = {{cx + 1.5f, cy - 5.4f}, {cx + 4.8f, cy - 2.5f}, {cx + 1.3f, cy - 1.5f}};
+                    g.DrawLines(&gp, head, 3);
+                    break;
+                }
+                case NavBtnId::NewFolder: {
+                    Gdiplus::Pen fp(hov ? Gdiplus::Color(255, 255, 218, 102) : Gdiplus::Color(255, 238, 194, 72), 1.55f);
+                    fp.SetStartCap(Gdiplus::LineCapRound); fp.SetEndCap(Gdiplus::LineCapRound); fp.SetLineJoin(Gdiplus::LineJoinRound);
+                    g.DrawRectangle(&fp, cx - 6.2f, cy - 3.0f, 12.4f, 8.6f);
+                    g.DrawLine(&fp, cx - 6.2f, cy - 3.0f, cx - 4.8f, cy - 5.4f);
+                    g.DrawLine(&fp, cx - 4.8f, cy - 5.4f, cx - 0.6f, cy - 5.4f);
+                    g.DrawLine(&fp, cx - 0.6f, cy - 5.4f, cx + 0.8f, cy - 3.0f);
+                    g.DrawLine(&fp, cx - 2.4f, cy + 1.3f, cx + 2.4f, cy + 1.3f);
+                    g.DrawLine(&fp, cx, cy - 1.1f, cx, cy + 3.7f);
+                    break;
+                }
+                case NavBtnId::Terminal: {
+                    g.DrawRectangle(&gp, cx - 6.4f, cy - 4.8f, 12.8f, 9.6f);
+                    Gdiplus::PointF ch[3] = {{cx - 3.8f, cy - 2.2f}, {cx - 1.2f, cy}, {cx - 3.8f, cy + 2.2f}};
+                    g.DrawLines(&gp, ch, 3);
+                    g.DrawLine(&gp, cx + 0.6f, cy + 2.2f, cx + 4.0f, cy + 2.2f);
+                    break;
+                }
+                case NavBtnId::PowerShell: {
+                    Gdiplus::Pen psPen(hov ? Gdiplus::Color(255, 102, 198, 255) : Gdiplus::Color(255, 76, 162, 245), 1.65f);
+                    psPen.SetStartCap(Gdiplus::LineCapRound); psPen.SetEndCap(Gdiplus::LineCapRound); psPen.SetLineJoin(Gdiplus::LineJoinRound);
+                    g.DrawRectangle(&psPen, cx - 6.4f, cy - 4.8f, 12.8f, 9.6f);
+                    Gdiplus::PointF ch[3] = {{cx - 3.6f, cy - 2.2f}, {cx - 0.8f, cy}, {cx - 3.6f, cy + 2.2f}};
+                    g.DrawLines(&psPen, ch, 3);
+                    g.DrawLine(&psPen, cx + 0.8f, cy + 2.2f, cx + 4.2f, cy + 2.2f);
+                    break;
+                }
+                case NavBtnId::Hidden: {
+                    Gdiplus::Color ec = g_exp.showHidden ? Gdiplus::Color(255, 0, 198, 248) : col;
+                    Gdiplus::Pen ep(ec, 1.55f);
+                    ep.SetStartCap(Gdiplus::LineCapRound); ep.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawArc(&ep, cx - 6.6f, cy - 4.6f, 13.2f, 9.2f, 195.0f, 150.0f);
+                    g.DrawArc(&ep, cx - 6.6f, cy - 4.6f, 13.2f, 9.2f, 15.0f, 150.0f);
+                    g.DrawEllipse(&ep, cx - 2.0f, cy - 2.0f, 4.0f, 4.0f);
+                    if (!g_exp.showHidden) {
+                        g.DrawLine(&ep, cx - 5.2f, cy + 4.6f, cx + 5.2f, cy - 4.6f);
+                    }
+                    break;
+                }
             }
         }
     }
 
-    // Borders around TreeView, ListView, and optional Image Preview Pane
     HPEN borderPen = CreatePen(PS_SOLID, 1, COL_BORDER);
     HGDIOBJ op2 = SelectObject(mem, borderPen);
     HGDIOBJ ob2 = SelectObject(mem, GetStockObject(NULL_BRUSH));
     int contentH = std::max<int>(50, h - EXP_CONTENT_Y - EXP_STATUS_H);
-    bool showPane = g_exp.showPreview && g_exp.previewW > 0;
-    int listRight = showPane ? (w - g_exp.previewW - 9) : (w - 3);
+
+    RECT treeCorner{g_exp.splitterX - 10, EXP_CONTENT_Y + contentH - 10, g_exp.splitterX, EXP_CONTENT_Y + contentH};
+    HBRUSH tcBr = CreateSolidBrush(COL_SURFACE);
+    FillRect(mem, &treeCorner, tcBr);
+    DeleteObject(tcBr);
 
     Rectangle(mem, 3, EXP_CONTENT_Y - 1, g_exp.splitterX + 1, EXP_CONTENT_Y + contentH + 1);
-    Rectangle(mem, g_exp.splitterX + 4, EXP_CONTENT_Y - 1, listRight, EXP_CONTENT_Y + contentH + 1);
+    Rectangle(mem, g_exp.splitterX + 4, EXP_CONTENT_Y - 1, w - 3, EXP_CONTENT_Y + contentH + 1);
 
-    // Draw dark Image Preview Pane on the right
-    if (showPane) {
-        RECT pRc{listRight + 5, EXP_CONTENT_Y - 1, w - 3, EXP_CONTENT_Y + contentH + 1};
-        HBRUSH pBg = CreateSolidBrush(COL_SURFACE);
-        FillRect(mem, &pRc, pBg);
-        DeleteObject(pBg);
-        Rectangle(mem, pRc.left, pRc.top, pRc.right, pRc.bottom);
-
-        RECT hdrRc{pRc.left + 10, pRc.top + 8, pRc.right - 10, pRc.top + 26};
-        SetTextColor(mem, COL_ACCENT);
-        DrawTextW(mem, L"PREVIEW", -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        int pad = 12;
-        RECT imgArea{pRc.left + pad, pRc.top + 32, pRc.right - pad, pRc.bottom - 58};
-        int areaW = std::max<int>(10, imgArea.right - imgArea.left);
-        int areaH = std::max<int>(10, imgArea.bottom - imgArea.top);
-
-        if (g_exp.hPreviewBmp && g_exp.previewImgW > 0 && g_exp.previewImgH > 0) {
-            double sx = static_cast<double>(areaW) / static_cast<double>(g_exp.previewImgW);
-            double sy = static_cast<double>(areaH) / static_cast<double>(g_exp.previewImgH);
-            double sc = std::min<double>(1.0, std::min<double>(sx, sy));
-            if (sc > 0.0) {
-                // Allow upscaling small icons gently up to fit neatly, capped at 2x
-                double fit = std::min<double>(sx, sy);
-                sc = std::min<double>(fit, 2.0);
-            }
-            int dw = std::max<int>(1, static_cast<int>(g_exp.previewImgW * sc));
-            int dh = std::max<int>(1, static_cast<int>(g_exp.previewImgH * sc));
-            int dx = imgArea.left + (areaW - dw) / 2;
-            int dy = imgArea.top + (areaH - dh) / 2;
-
-            HDC srcDC = CreateCompatibleDC(mem);
-            HGDIOBJ oldSrc = SelectObject(srcDC, g_exp.hPreviewBmp);
-            SetStretchBltMode(mem, HALFTONE);
-            SetBrushOrgEx(mem, 0, 0, nullptr);
-            StretchBlt(mem, dx, dy, dw, dh, srcDC, 0, 0, g_exp.previewImgW, g_exp.previewImgH, SRCCOPY);
-            SelectObject(srcDC, oldSrc);
-            DeleteDC(srcDC);
-            Rectangle(mem, dx - 1, dy - 1, dx + dw + 1, dy + dh + 1);
-        } else {
-            SetTextColor(mem, COL_MUTED);
-            DrawTextW(mem, g_exp.previewName.empty() ? L"Select an image to preview\n(Alt+P to toggle)" : L"No image preview\nfor this item",
-                      -1, &imgArea, DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
-        }
-
-        if (!g_exp.previewName.empty()) {
-            RECT nameRc{pRc.left + 10, pRc.bottom - 48, pRc.right - 10, pRc.bottom - 28};
-            RECT metaRc{pRc.left + 10, pRc.bottom - 26, pRc.right - 10, pRc.bottom - 8};
-            SetTextColor(mem, COL_TEXT);
-            DrawTextW(mem, g_exp.previewName.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SetTextColor(mem, COL_MUTED);
-            DrawTextW(mem, g_exp.previewMeta.c_str(), -1, &metaRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
-    }
-
-    // Custom dark status bar strip
     RECT stRc{0, h - EXP_STATUS_H, w, h};
     HBRUSH stBr = CreateSolidBrush(COL_SURFACE);
     FillRect(mem, &stRc, stBr);
@@ -1738,7 +2061,12 @@ void ShowContextMenu(POINT screenPt) {
         y += 8;
     };
 
-    if (!selPaths.empty()) addRow(IDM_FILE_OPEN, CtxIconKind::Open, L"Open", L"Enter");
+    if (!selPaths.empty()) {
+        bool isSingleImg = (selPaths.size() == 1 && fs::is_regular_file(selPaths.front()) &&
+                            IsPreviewableImageExt(ToLower(fs::path(selPaths.front()).extension().wstring())));
+        addRow(IDM_FILE_OPEN, CtxIconKind::Open, isSingleImg ? L"View Image" : L"Open", L"Enter");
+        if (isSingleImg) addRow(IDM_FILE_OPEN_EXTERNAL, CtxIconKind::Open, L"Open Externally");
+    }
 
     if (isSingleArchive) {
         addSep();
@@ -1812,7 +2140,6 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             {
                 std::wstring ini = GetConfigIniPath();
                 g_exp.showHidden = GetPrivateProfileIntW(L"ExplorerBai", L"ShowHidden", 0, ini.c_str()) != 0;
-                g_exp.showPreview = GetPrivateProfileIntW(L"ExplorerBai", L"ShowPreview", 1, ini.c_str()) != 0;
                 g_exp.splitterX = std::clamp<int>(GetPrivateProfileIntW(L"ExplorerBai", L"SplitterX", 220, ini.c_str()), 140, 480);
             }
             if (!g_exp.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_exp.gdiplusToken, &gsi, nullptr); }
@@ -1864,8 +2191,15 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TreeView_SetImageList(g_exp.hwndTree, g_exp.hSysImageList, TVSIL_NORMAL);
             g_exp.origTreeProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndTree, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TreeScrollSyncProc)));
 
-            g_treeScrollData = ThinScrollData{g_exp.hwndTree, false, false, false, 0, 0, 0};
+            g_exp.hwndTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, hInst, nullptr);
+            if (g_exp.hwndTooltip) SetWindowPos(g_exp.hwndTooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            g_treeScrollData = ThinScrollData{g_exp.hwndTree, false, false, false, false, 0, 0, 0};
             g_exp.hwndTreeScroll = CreateWindowExW(0, L"ExplorerBaiThinScroll", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, hInst, &g_treeScrollData);
+            g_treeHScrollData = ThinScrollData{g_exp.hwndTree, false, true, false, false, 0, 0, 0};
+            g_exp.hwndTreeHScroll = CreateWindowExW(0, L"ExplorerBaiThinScroll", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, hInst, &g_treeHScrollData);
 
             g_exp.hwndListHost = CreateWindowExW(0, L"ExplorerBaiClipHost", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, hwnd, nullptr, hInst, nullptr);
             g_exp.hwndList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, g_exp.hwndListHost, ToMenuId(ID_LIST_FILES), hInst, nullptr);
@@ -1878,8 +2212,10 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ListView_SetImageList(g_exp.hwndList, g_exp.hSysImageList, LVSIL_SMALL);
             g_exp.origListProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndList, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ListScrollSyncProc)));
 
-            g_listScrollData = ThinScrollData{g_exp.hwndList, true, false, false, 0, 0, 0};
+            g_listScrollData = ThinScrollData{g_exp.hwndList, true, false, false, false, 0, 0, 0};
             g_exp.hwndListScroll = CreateWindowExW(0, L"ExplorerBaiThinScroll", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, hInst, &g_listScrollData);
+            g_listHScrollData = ThinScrollData{g_exp.hwndList, true, true, false, false, 0, 0, 0};
+            g_exp.hwndListHScroll = CreateWindowExW(0, L"ExplorerBaiThinScroll", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, hInst, &g_listHScrollData);
 
             if (HWND hHeader = ListView_GetHeader(g_exp.hwndList)) {
                 SetWindowTheme(hHeader, L"DarkMode_ItemsView", nullptr);
@@ -1991,18 +2327,15 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         case NavBtnId::Refresh: LoadDirectory(g_exp.currentPath, false); break;
                         case NavBtnId::NewFolder: CreateNewFolder(); break;
                         case NavBtnId::Terminal: LaunchExplorerAsync(L"cmd.exe", L"", g_exp.currentPath); break;
+                        case NavBtnId::PowerShell: {
+                            std::wstring args = L"-NoExit -Command \"Set-Location -LiteralPath '" + g_exp.currentPath + L"'\"";
+                            LaunchExplorerAsync(L"powershell.exe", args, g_exp.currentPath);
+                            break;
+                        }
                         case NavBtnId::Hidden: {
                             g_exp.showHidden = !g_exp.showHidden;
                             RECT rc{}; GetClientRect(hwnd, &rc); LayoutControls(rc.right, rc.bottom);
                             LoadDirectory(g_exp.currentPath, false);
-                            break;
-                        }
-                        case NavBtnId::Preview: {
-                            g_exp.showPreview = !g_exp.showPreview;
-                            if (!g_exp.showPreview) ClearImagePreview();
-                            else UpdateImagePreviewForSelection();
-                            RECT rc{}; GetClientRect(hwnd, &rc); LayoutControls(rc.right, rc.bottom);
-                            InvalidateRect(hwnd, nullptr, FALSE);
                             break;
                         }
                     }
@@ -2031,6 +2364,11 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_VIEW_REFRESH: LoadDirectory(g_exp.currentPath, false); return 0;
                 case IDM_FILE_NEW_FOLDER: CreateNewFolder(); return 0;
                 case IDM_FILE_OPEN: OpenSelectedItem(); return 0;
+                case IDM_FILE_OPEN_EXTERNAL: {
+                    auto sel = GetSelectedPaths();
+                    if (!sel.empty()) LaunchExplorerAsync(sel.front(), L"", g_exp.currentPath);
+                    return 0;
+                }
                 case IDM_FILE_OPEN_TERMINAL: {
                     auto sel = GetSelectedPaths();
                     std::wstring dir = (sel.size() == 1 && fs::is_directory(sel.front())) ? sel.front() : g_exp.currentPath;
@@ -2136,7 +2474,6 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY: {
             std::wstring ini = GetConfigIniPath();
             WritePrivateProfileStringW(L"ExplorerBai", L"ShowHidden", g_exp.showHidden ? L"1" : L"0", ini.c_str());
-            WritePrivateProfileStringW(L"ExplorerBai", L"ShowPreview", g_exp.showPreview ? L"1" : L"0", ini.c_str());
             WritePrivateProfileStringW(L"ExplorerBai", L"SplitterX", std::to_wstring(g_exp.splitterX).c_str(), ini.c_str());
             RECT wr{};
             if (!IsIconic(hwnd) && GetWindowRect(hwnd, &wr)) {
@@ -2148,15 +2485,16 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_exp.hBgBrush) { DeleteObject(g_exp.hBgBrush); g_exp.hBgBrush = nullptr; }
             if (g_exp.hEditBrush) { DeleteObject(g_exp.hEditBrush); g_exp.hEditBrush = nullptr; }
             CloseExplorerContextMenu();
-            ClearImagePreview();
+            CloseImageViewer();
+            if (g_exp.hwndTooltip && IsWindow(g_exp.hwndTooltip)) { DestroyWindow(g_exp.hwndTooltip); g_exp.hwndTooltip = nullptr; }
             if (g_exp.gdiplusToken) { Gdiplus::GdiplusShutdown(g_exp.gdiplusToken); g_exp.gdiplusToken = 0; }
             g_exp.allEntries.clear(); g_exp.allEntries.shrink_to_fit();
             g_exp.visibleIndices.clear(); g_exp.visibleIndices.shrink_to_fit();
             g_exp.tabs.clear();
-            g_listScrollData.target = nullptr;
-            g_treeScrollData.target = nullptr;
-            g_exp.hwndTreeHost = g_exp.hwndTree = g_exp.hwndTreeScroll = nullptr;
-            g_exp.hwndListHost = g_exp.hwndList = g_exp.hwndListScroll = nullptr;
+            g_listScrollData.target = g_listHScrollData.target = nullptr;
+            g_treeScrollData.target = g_treeHScrollData.target = nullptr;
+            g_exp.hwndTreeHost = g_exp.hwndTree = g_exp.hwndTreeScroll = g_exp.hwndTreeHScroll = nullptr;
+            g_exp.hwndListHost = g_exp.hwndList = g_exp.hwndListScroll = g_exp.hwndListHScroll = nullptr;
             g_exp.hwndMain = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
@@ -2174,9 +2512,9 @@ bool IsExplorerWindowOpen() {
 
 void OpenExplorerAtPath(const std::wstring& path) {
     if (IsExplorerWindowOpen()) {
-        ShowWindow(g_exp.hwndMain, SW_RESTORE);
-        SetForegroundWindow(g_exp.hwndMain);
         if (!path.empty()) LoadDirectory(path, true);
+        ForceWindowToForeground(g_exp.hwndMain);
+        SetFocus(g_exp.hwndList);
         return;
     }
 
@@ -2196,7 +2534,11 @@ void OpenExplorerAtPath(const std::wstring& path) {
     int eh = std::clamp<int>(GetPrivateProfileIntW(L"ExplorerBai", L"Height", 680, ini.c_str()), 420, 1600);
     HWND hwnd = CreateWindowExW(0, L"ExplorerBaiMainWindow", L"ExplorerBai", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, ew, eh, nullptr, nullptr, hInst, &initPath);
-    if (hwnd) { ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); }
+    if (hwnd) {
+        ForceWindowToForeground(hwnd);
+        UpdateWindow(hwnd);
+        if (g_exp.hwndList) SetFocus(g_exp.hwndList);
+    }
 }
 
 void OpenExplorerWindow() {
@@ -2240,14 +2582,6 @@ bool HandleExplorerAccelerator(const MSG& msg) {
     if (alt && msg.wParam == VK_LEFT) { if (g_exp.historyIndex > 0) { --g_exp.historyIndex; LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false); } return true; }
     if (alt && msg.wParam == VK_RIGHT) { if (g_exp.historyIndex >= 0 && static_cast<size_t>(g_exp.historyIndex + 1) < g_exp.history.size()) { ++g_exp.historyIndex; LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false); } return true; }
     if (alt && msg.wParam == VK_UP) { fs::path p(g_exp.currentPath); if (p.has_parent_path() && p.parent_path() != p) LoadDirectory(p.parent_path().wstring(), true); return true; }
-    if (alt && msg.wParam == 'P') {
-        g_exp.showPreview = !g_exp.showPreview;
-        if (!g_exp.showPreview) ClearImagePreview();
-        else UpdateImagePreviewForSelection();
-        RECT rc{}; GetClientRect(g_exp.hwndMain, &rc); LayoutControls(rc.right, rc.bottom);
-        InvalidateRect(g_exp.hwndMain, nullptr, FALSE);
-        return true;
-    }
 
     if (!inEdit) {
         if (ctrl && !shift && !alt && msg.wParam == 'A') { SelectAllItems(); return true; }
@@ -2256,6 +2590,11 @@ bool HandleExplorerAccelerator(const MSG& msg) {
         if (ctrl && !shift && !alt && msg.wParam == 'X') { CopyOrCutSelectedToClipboard(true); return true; }
         if (ctrl && !shift && !alt && msg.wParam == 'V') { PasteFromClipboard(); return true; }
         if (ctrl && shift && !alt && msg.wParam == 'N') { CreateNewFolder(); return true; }
+        if (ctrl && shift && !alt && msg.wParam == 'P') {
+            std::wstring args = L"-NoExit -Command \"Set-Location -LiteralPath '" + g_exp.currentPath + L"'\"";
+            LaunchExplorerAsync(L"powershell.exe", args, g_exp.currentPath);
+            return true;
+        }
         if (!ctrl && !alt && msg.wParam == VK_F2) { RenameSelectedItem(); return true; }
         if (!ctrl && !alt && msg.wParam == VK_DELETE) { DeleteSelectedItems(shift); return true; }
         if (!ctrl && !alt && msg.wParam == VK_BACK) {

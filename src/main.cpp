@@ -51,10 +51,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
 
     bool applyPending = (cmd.find(L"--apply-pending") != std::wstring::npos);
 
+    bool wantShell = (cmd.find(L"--shell") != std::wstring::npos);
+    bool wantHub = (cmd.find(L"--hub") != std::wstring::npos);
+    bool wantExplorer = (cmd.find(L"--explorer") != std::wstring::npos);
+    bool wantReg = (cmd.find(L"--reg") != std::wstring::npos);
+    bool wasUpdated = (cmd.find(L"--updated") != std::wstring::npos);
+
     ShellBaiIpcCmd desiredCmd = IPC_OPEN_HUB;
-    if (cmd.find(L"--shell") != std::wstring::npos) desiredCmd = IPC_OPEN_SHELL;
-    else if (cmd.find(L"--explorer") != std::wstring::npos) desiredCmd = IPC_OPEN_EXPLORER;
-    else if (cmd.find(L"--reg") != std::wstring::npos) desiredCmd = IPC_OPEN_REG;
+    if (wantShell) desiredCmd = IPC_OPEN_SHELL;
+    else if (wantExplorer) desiredCmd = IPC_OPEN_EXPLORER;
+    else if (wantReg) desiredCmd = IPC_OPEN_REG;
 
     HANDLE hMutex = nullptr;
     if (!IsProcessElevated()) {
@@ -75,12 +81,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     };
     InitCommonControlsEx(&icc);
 
-    switch (desiredCmd) {
-        case IPC_OPEN_SHELL: OpenShellTaskbar(); break;
-        case IPC_OPEN_EXPLORER: OpenExplorerWindow(); break;
-        case IPC_OPEN_REG: OpenRegWindow(); break;
-        case IPC_OPEN_HUB:
-        default: OpenHubWindow(applyPending); break;
+    if (wantShell) {
+        OpenShellTaskbar();
+        if (wantHub || wasUpdated) OpenHubWindow(applyPending);
+    } else if (wantExplorer) {
+        OpenExplorerWindow();
+    } else if (wantReg) {
+        OpenRegWindow();
+    } else {
+        OpenHubWindow(applyPending);
     }
 
     MSG msg{};

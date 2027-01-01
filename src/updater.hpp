@@ -13,4 +13,4 @@ struct UpdateCheckResult {
 };
 
 void StartAsyncUpdateCheck(HWND notifyHwnd);
-bool DownloadAndInstallUpdate(HWND parentHwnd, const UpdateCheckResult& info, bool relaunchShellMode, std::wstring& outError);
+bool DownloadAndInstallUpdate(HWND parentHwnd, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub, std::wstring& outError);

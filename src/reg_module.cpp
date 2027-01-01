@@ -2,6 +2,8 @@
 
 #include <windowsx.h>
 #include <commctrl.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <uxtheme.h>
 
 #include <algorithm>
@@ -60,6 +62,8 @@ struct RegValueEntry {
 
 struct RegState {
     HWND hwnd = nullptr;
+    HWND hwndTooltip = nullptr;
+    ULONG_PTR gdiplusToken = 0;
     HWND hwndAddr = nullptr;
     HWND hwndTree = nullptr;
     HWND hwndList = nullptr;
@@ -294,18 +298,20 @@ void EditSelectedValue() {
 void LayoutRegButtons() {
     g_reg.buttons.clear();
     int x = 6;
-    auto add = [&](int id, const wchar_t* lbl, int bw) {
-        g_reg.buttons.push_back(RegBtn{id, lbl, {x, 4, x + bw, REG_TOOLBAR_H}});
+    auto add = [&](int id, const wchar_t* tip, int bw) {
+        g_reg.buttons.push_back(RegBtn{id, tip, {x, 4, x + bw, REG_TOOLBAR_H}});
         x += bw + 4;
     };
-    add(IDM_REG_NEW_KEY, L"+ Key", 64);
-    add(IDM_REG_DEL_KEY, L"Del Key", 68);
-    add(IDM_REG_NEW_SZ, L"+ String", 72);
-    add(IDM_REG_NEW_DWORD, L"+ DWORD", 76);
-    add(IDM_REG_EDIT_VAL, L"Edit Val", 68);
-    add(IDM_REG_DEL_VAL, L"Del Val", 68);
-    add(IDM_REG_EXPORT, L"Export .reg", 84);
-    add(IDM_REG_REFRESH, L"Refresh (F5)", 92);
+    add(IDM_REG_NEW_KEY,   L"New Subkey", 32);
+    add(IDM_REG_DEL_KEY,   L"Delete Selected Key", 32);
+    x += 6;
+    add(IDM_REG_NEW_SZ,    L"New String Value (REG_SZ)", 32);
+    add(IDM_REG_NEW_DWORD, L"New DWORD Value (32-bit)", 32);
+    add(IDM_REG_EDIT_VAL,  L"Edit Selected Value", 32);
+    add(IDM_REG_DEL_VAL,   L"Delete Selected Value", 32);
+    x += 6;
+    add(IDM_REG_EXPORT,    L"Export Branch (.reg)", 32);
+    add(IDM_REG_REFRESH,   L"Refresh (F5)", 32);
 }
 
 void PaintRegChrome(HWND hwnd, HDC hdc) {
@@ -324,18 +330,80 @@ void PaintRegChrome(HWND hwnd, HDC hdc) {
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_reg.hSmallFont);
 
-    for (size_t i = 0; i < g_reg.buttons.size(); ++i) {
-        const auto& b = g_reg.buttons[i];
-        bool hov = (static_cast<int>(i) == g_reg.hoverBtn);
-        HBRUSH br = CreateSolidBrush(hov ? COL_HOVER : COL_SURFACE);
-        HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-        HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
-        RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
-        SelectObject(mem, ob); SelectObject(mem, op);
-        DeleteObject(br); DeleteObject(pen);
-        SetTextColor(mem, COL_TEXT);
-        RECT tr = b.rc;
-        DrawTextW(mem, b.label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        for (size_t i = 0; i < g_reg.buttons.size(); ++i) {
+            const auto& b = g_reg.buttons[i];
+            bool hov = (static_cast<int>(i) == g_reg.hoverBtn);
+            HBRUSH br = CreateSolidBrush(hov ? COL_HOVER : COL_SURFACE);
+            HPEN pen = CreatePen(PS_SOLID, 1, hov ? RGB(72, 88, 114) : COL_BORDER);
+            HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
+            RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(br); DeleteObject(pen);
+
+            float cx = (b.rc.left + b.rc.right) * 0.5f;
+            float cy = (b.rc.top + b.rc.bottom) * 0.5f;
+            bool isDel = (b.cmdId == IDM_REG_DEL_KEY || b.cmdId == IDM_REG_DEL_VAL);
+            Gdiplus::Color col = isDel ? (hov ? Gdiplus::Color(255, 248, 96, 108) : Gdiplus::Color(255, 224, 128, 134))
+                                       : (hov ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 222, 234, 248));
+            Gdiplus::Pen gp(col, 1.55f);
+            gp.SetStartCap(Gdiplus::LineCapRound); gp.SetEndCap(Gdiplus::LineCapRound); gp.SetLineJoin(Gdiplus::LineJoinRound);
+
+            switch (b.cmdId) {
+                case IDM_REG_NEW_KEY: {
+                    Gdiplus::Pen fp(hov ? Gdiplus::Color(255, 255, 218, 102) : Gdiplus::Color(255, 236, 192, 72), 1.5f);
+                    fp.SetStartCap(Gdiplus::LineCapRound); fp.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawRectangle(&fp, cx - 6.0f, cy - 2.8f, 12.0f, 8.2f);
+                    g.DrawLine(&fp, cx - 6.0f, cy - 2.8f, cx - 4.6f, cy - 5.0f);
+                    g.DrawLine(&fp, cx - 4.6f, cy - 5.0f, cx - 0.6f, cy - 5.0f);
+                    g.DrawLine(&fp, cx - 0.6f, cy - 5.0f, cx + 0.6f, cy - 2.8f);
+                    g.DrawLine(&fp, cx - 2.2f, cy + 1.3f, cx + 2.2f, cy + 1.3f);
+                    g.DrawLine(&fp, cx, cy - 0.9f, cx, cy + 3.5f);
+                    break;
+                }
+                case IDM_REG_DEL_KEY:
+                case IDM_REG_DEL_VAL:
+                    g.DrawLine(&gp, cx - 5.2f, cy - 3.6f, cx + 5.2f, cy - 3.6f);
+                    g.DrawLine(&gp, cx - 1.8f, cy - 5.4f, cx + 1.8f, cy - 5.4f);
+                    g.DrawRectangle(&gp, cx - 3.8f, cy - 3.4f, 7.6f, 8.8f);
+                    g.DrawLine(&gp, cx - 1.3f, cy - 1.2f, cx - 1.3f, cy + 3.4f);
+                    g.DrawLine(&gp, cx + 1.3f, cy - 1.2f, cx + 1.3f, cy + 3.4f);
+                    break;
+                case IDM_REG_NEW_SZ:
+                    g.DrawLine(&gp, cx - 5.5f, cy - 4.0f, cx + 1.5f, cy - 4.0f);
+                    g.DrawLine(&gp, cx - 2.0f, cy - 4.0f, cx - 2.0f, cy + 4.5f);
+                    g.DrawLine(&gp, cx + 2.0f, cy + 1.5f, cx + 6.4f, cy + 1.5f);
+                    g.DrawLine(&gp, cx + 4.2f, cy - 0.7f, cx + 4.2f, cy + 3.7f);
+                    break;
+                case IDM_REG_NEW_DWORD:
+                    g.DrawEllipse(&gp, cx - 6.0f, cy - 4.0f, 5.2f, 8.0f);
+                    g.DrawLine(&gp, cx + 2.0f, cy - 4.0f, cx + 2.0f, cy + 4.0f);
+                    g.DrawLine(&gp, cx + 4.0f, cy + 2.0f, cx + 7.2f, cy + 2.0f);
+                    g.DrawLine(&gp, cx + 5.6f, cy + 0.4f, cx + 5.6f, cy + 3.6f);
+                    break;
+                case IDM_REG_EDIT_VAL:
+                    g.DrawLine(&gp, cx - 4.8f, cy + 4.8f, cx + 3.8f, cy - 3.8f);
+                    g.DrawLine(&gp, cx + 1.4f, cy - 5.2f, cx + 5.2f, cy - 1.4f);
+                    g.DrawLine(&gp, cx - 5.2f, cy + 5.2f, cx - 2.0f, cy + 4.8f);
+                    break;
+                case IDM_REG_EXPORT:
+                    g.DrawRectangle(&gp, cx - 5.2f, cy - 1.2f, 10.4f, 6.4f);
+                    g.DrawLine(&gp, cx, cy - 5.6f, cx, cy + 1.4f);
+                    g.DrawLine(&gp, cx - 2.8f, cy - 1.2f, cx, cy + 1.6f);
+                    g.DrawLine(&gp, cx + 2.8f, cy - 1.2f, cx, cy + 1.6f);
+                    break;
+                case IDM_REG_REFRESH: {
+                    g.DrawArc(&gp, cx - 5.0f, cy - 5.0f, 10.0f, 10.0f, 35.0f, 285.0f);
+                    Gdiplus::PointF h3[3] = {{cx + 1.5f, cy - 5.4f}, {cx + 4.8f, cy - 2.5f}, {cx + 1.3f, cy - 1.5f}};
+                    g.DrawLines(&gp, h3, 3);
+                    break;
+                }
+            }
+        }
     }
 
     RECT stRc{0, h - REG_STATUS_H, w, h};
@@ -361,6 +429,7 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_reg.hwnd = hwnd;
+            if (!g_reg.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_reg.gdiplusToken, &gsi, nullptr); }
             ApplyDarkModeToWindow(hwnd);
             g_reg.hBgBrush = CreateSolidBrush(COL_BG);
             g_reg.hEditBrush = CreateSolidBrush(COL_SURFACE);
@@ -377,6 +446,17 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             LayoutRegButtons();
+            g_reg.hwndTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, hInst, nullptr);
+            if (g_reg.hwndTooltip) {
+                SetWindowPos(g_reg.hwndTooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                for (size_t i = 0; i < g_reg.buttons.size(); ++i) {
+                    TOOLINFOW ti{sizeof(ti)}; ti.uFlags = TTF_SUBCLASS; ti.hwnd = hwnd; ti.uId = static_cast<UINT_PTR>(i + 1);
+                    ti.rect = g_reg.buttons[i].rc; ti.lpszText = const_cast<wchar_t*>(g_reg.buttons[i].label);
+                    SendMessageW(g_reg.hwndTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+                }
+            }
 
             g_reg.hwndAddr = CreateWindowExW(0, L"EDIT", L"Computer", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_READONLY, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_ADDRESS), hInst, nullptr);
             g_reg.hwndTree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_TREE), hInst, nullptr);
@@ -599,6 +679,8 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_reg.hBgBrush) { DeleteObject(g_reg.hBgBrush); g_reg.hBgBrush = nullptr; }
             if (g_reg.hEditBrush) { DeleteObject(g_reg.hEditBrush); g_reg.hEditBrush = nullptr; }
             g_reg.values.clear(); g_reg.values.shrink_to_fit();
+            if (g_reg.hwndTooltip && IsWindow(g_reg.hwndTooltip)) { DestroyWindow(g_reg.hwndTooltip); g_reg.hwndTooltip = nullptr; }
+            if (g_reg.gdiplusToken) { Gdiplus::GdiplusShutdown(g_reg.gdiplusToken); g_reg.gdiplusToken = 0; }
             g_reg.hwnd = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
@@ -615,7 +697,7 @@ bool IsRegWindowOpen() {
 }
 
 void OpenRegWindow() {
-    if (IsRegWindowOpen()) { ShowWindow(g_reg.hwnd, SW_RESTORE); SetForegroundWindow(g_reg.hwnd); return; }
+    if (IsRegWindowOpen()) { ForceWindowToForeground(g_reg.hwnd); return; }
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     static bool registered = false;

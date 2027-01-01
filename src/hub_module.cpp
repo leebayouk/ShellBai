@@ -4,6 +4,8 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <psapi.h>
 #include <shlwapi.h>
 #include <uxtheme.h>
@@ -136,6 +138,8 @@ struct ActionButton {
 
 struct HubState {
     HWND hwnd = nullptr;
+    HWND hwndTooltip = nullptr;
+    ULONG_PTR gdiplusToken = 0;
     HFONT hFont = nullptr;
     HFONT hBoldFont = nullptr;
     HFONT hTitleFont = nullptr;
@@ -247,10 +251,10 @@ void LayoutHubGeometry() {
     }
 
     g_hub.buttons = {
-        {ActionId::ThemeToggle,        g_hub.darkMode ? L"Light" : L"Dark", {HUB_W - 270, 9, HUB_W - 214, 35}, false, false},
-        {ActionId::UpdateBtn,          g_hub.updateBtnText,                 {HUB_W - 206, 9, HUB_W - 84,  35}, false, false},
-        {ActionId::MinimizeBtn,        L"-",                                {HUB_W - 76,  9, HUB_W - 44,  35}, false, false},
-        {ActionId::CloseBtn,           L"X",                                {HUB_W - 38,  9, HUB_W - 8,   35}, false, false},
+        {ActionId::ThemeToggle,        g_hub.darkMode ? L"Switch to Light Theme" : L"Switch to Dark Theme", {HUB_W - 246, 9, HUB_W - 214, 35}, false, false},
+        {ActionId::UpdateBtn,          g_hub.updateBtnText,                                                   {HUB_W - 206, 9, HUB_W - 84,  35}, false, false},
+        {ActionId::MinimizeBtn,        L"Minimize",                                                           {HUB_W - 76,  9, HUB_W - 44,  35}, false, false},
+        {ActionId::CloseBtn,           L"Close",                                                              {HUB_W - 38,  9, HUB_W - 8,   35}, false, false},
 
         // Per-section dedicated Restore buttons in each card header
         {ActionId::RestoreShellBtn,    L"Restore Shell",    {274, 62, 378, 84}, false, false},
@@ -1048,21 +1052,83 @@ void PaintHub(HWND hwnd, HDC hdc) {
     RECT stTxt{406, 556, 754, 582};
     DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    // Action buttons
-    for (size_t i = 0; i < g_hub.buttons.size(); ++i) {
-        const auto& b = g_hub.buttons[i];
-        bool hov = (static_cast<int>(i) == g_hub.hoverButton);
-        COLORREF fillCol = b.primary ? (hov ? pal.accentHover : pal.accent)
-                         : (b.danger ? (hov ? pal.dangerHover : pal.dangerBg)
-                                     : (hov ? pal.btnHover : pal.btnBg));
-        COLORREF borderCol = (b.primary || b.danger) ? fillCol : pal.cardBorder;
-        DrawRoundedRect(mem, b.rc, 8, fillCol, borderCol);
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        bool isHeaderBtn = (b.id == ActionId::RestoreShellBtn || b.id == ActionId::RestoreServicesBtn);
-        SelectObject(mem, (b.primary || b.danger) ? g_hub.hBoldFont : (isHeaderBtn ? g_hub.hSmallFont : g_hub.hFont));
-        SetTextColor(mem, (b.primary || b.danger) ? RGB(255, 255, 255) : pal.text);
-        RECT tr = b.rc;
-        DrawTextW(mem, b.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        for (size_t i = 0; i < g_hub.buttons.size(); ++i) {
+            const auto& b = g_hub.buttons[i];
+            bool hov = (static_cast<int>(i) == g_hub.hoverButton);
+            COLORREF fillCol = b.primary ? (hov ? pal.accentHover : pal.accent)
+                             : (b.danger ? (hov ? pal.dangerHover : pal.dangerBg)
+                                         : ((b.id == ActionId::CloseBtn && hov) ? pal.dangerBg : (hov ? pal.btnHover : pal.btnBg)));
+            COLORREF borderCol = (b.primary || b.danger || (b.id == ActionId::CloseBtn && hov)) ? fillCol : pal.cardBorder;
+            DrawRoundedRect(mem, b.rc, 8, fillCol, borderCol);
+
+            float cx = (b.rc.left + b.rc.right) * 0.5f;
+            float cy = (b.rc.top + b.rc.bottom) * 0.5f;
+            COLORREF txtRgb = (b.primary || b.danger || (b.id == ActionId::CloseBtn && hov)) ? RGB(255, 255, 255) : pal.text;
+            Gdiplus::Color icCol(255, GetRValue(txtRgb), GetGValue(txtRgb), GetBValue(txtRgb));
+            Gdiplus::Pen gp(icCol, 1.65f);
+            gp.SetStartCap(Gdiplus::LineCapRound); gp.SetEndCap(Gdiplus::LineCapRound); gp.SetLineJoin(Gdiplus::LineJoinRound);
+
+            if (b.id == ActionId::ThemeToggle) {
+                if (g_hub.darkMode) {
+                    Gdiplus::Pen sp(Gdiplus::Color(255, 250, 206, 86), 1.55f);
+                    sp.SetStartCap(Gdiplus::LineCapRound); sp.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawEllipse(&sp, cx - 3.6f, cy - 3.6f, 7.2f, 7.2f);
+                    g.DrawLine(&sp, cx, cy - 7.0f, cx, cy - 5.4f);
+                    g.DrawLine(&sp, cx, cy + 5.4f, cx, cy + 7.0f);
+                    g.DrawLine(&sp, cx - 7.0f, cy, cx - 5.4f, cy);
+                    g.DrawLine(&sp, cx + 5.4f, cy, cx + 7.0f, cy);
+                    g.DrawLine(&sp, cx - 4.9f, cy - 4.9f, cx - 3.8f, cy - 3.8f);
+                    g.DrawLine(&sp, cx + 3.8f, cy + 3.8f, cx + 4.9f, cy + 4.9f);
+                    g.DrawLine(&sp, cx + 4.9f, cy - 4.9f, cx + 3.8f, cy - 3.8f);
+                    g.DrawLine(&sp, cx - 3.8f, cy + 3.8f, cx - 4.9f, cy + 4.9f);
+                } else {
+                    g.DrawArc(&gp, cx - 5.4f, cy - 5.4f, 10.8f, 10.8f, 35.0f, 250.0f);
+                    g.DrawArc(&gp, cx - 2.0f, cy - 4.8f, 7.6f, 9.6f, 80.0f, 190.0f);
+                }
+                continue;
+            }
+            if (b.id == ActionId::MinimizeBtn) {
+                g.DrawLine(&gp, cx - 5.0f, cy + 1.0f, cx + 5.0f, cy + 1.0f);
+                continue;
+            }
+            if (b.id == ActionId::CloseBtn) {
+                g.DrawLine(&gp, cx - 4.4f, cy - 4.4f, cx + 4.4f, cy + 4.4f);
+                g.DrawLine(&gp, cx + 4.4f, cy - 4.4f, cx - 4.4f, cy + 4.4f);
+                continue;
+            }
+
+            bool isHeaderBtn = (b.id == ActionId::RestoreShellBtn || b.id == ActionId::RestoreServicesBtn);
+            SelectObject(mem, (b.primary || b.danger) ? g_hub.hBoldFont : (isHeaderBtn ? g_hub.hSmallFont : g_hub.hFont));
+            SetTextColor(mem, txtRgb);
+            RECT tr = b.rc;
+
+            if (b.id == ActionId::OpenExplorer || b.id == ActionId::OpenReg || b.id == ActionId::OpenBackups) {
+                float ix = static_cast<float>(b.rc.left + 15);
+                if (b.id == ActionId::OpenExplorer) {
+                    Gdiplus::SolidBrush fb(Gdiplus::Color(255, 240, 196, 74));
+                    g.FillRectangle(&fb, ix - 5.5f, cy - 4.8f, 4.8f, 2.5f);
+                    g.FillRectangle(&fb, ix - 5.5f, cy - 2.6f, 11.0f, 7.4f);
+                } else if (b.id == ActionId::OpenReg) {
+                    Gdiplus::Pen rp(icCol, 1.35f);
+                    g.DrawRectangle(&rp, ix - 4.6f, cy - 4.6f, 3.6f, 3.6f);
+                    g.DrawRectangle(&rp, ix + 1.0f, cy - 4.6f, 3.6f, 3.6f);
+                    g.DrawRectangle(&rp, ix - 4.6f, cy + 1.0f, 3.6f, 3.6f);
+                    g.DrawRectangle(&rp, ix + 1.0f, cy + 1.0f, 3.6f, 3.6f);
+                } else {
+                    Gdiplus::Pen bp(icCol, 1.45f);
+                    g.DrawEllipse(&bp, ix - 5.0f, cy - 5.0f, 10.0f, 10.0f);
+                    g.DrawLine(&bp, ix, cy - 3.0f, ix, cy + 0.5f);
+                    g.DrawLine(&bp, ix, cy + 0.5f, ix + 2.6f, cy + 1.8f);
+                }
+                tr.left += 18;
+            }
+            DrawTextW(mem, b.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
     }
 
     // Outer frameless rounded border
@@ -1149,7 +1215,12 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
                     LayoutHubGeometry();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     std::wstring err;
-                    if (DownloadAndInstallUpdate(hwnd, g_hub.pendingUpdate, IsShellTaskbarOpen(), err)) {
+                    bool relaunchShell = IsShellTaskbarOpen() || IsFullShellActuallyActive() || (FindWindowW(L"ShellBaiTaskbar", nullptr) != nullptr);
+                    if (DownloadAndInstallUpdate(hwnd, g_hub.pendingUpdate, relaunchShell, true, err)) {
+                        if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
+                            PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
+                        }
+                        CloseShellTaskbar();
                         PostQuitMessage(0);
                     } else {
                         MessageBoxW(hwnd, err.c_str(), L"Update Failed", MB_ICONERROR | MB_OK);
@@ -1173,7 +1244,24 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_hub.hwnd = hwnd;
+            if (!g_hub.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_hub.gdiplusToken, &gsi, nullptr); }
             AllowIpcMessages(hwnd);
+            g_hub.hwndTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (g_hub.hwndTooltip) {
+                SetWindowPos(g_hub.hwndTooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                const struct { RECT r; const wchar_t* t; } tips[3] = {
+                    {{HUB_W - 246, 9, HUB_W - 214, 35}, L"Toggle Light / Dark Theme"},
+                    {{HUB_W - 76,  9, HUB_W - 44,  35}, L"Minimize"},
+                    {{HUB_W - 38,  9, HUB_W - 8,   35}, L"Close"},
+                };
+                for (int i = 0; i < 3; ++i) {
+                    TOOLINFOW ti{sizeof(ti)}; ti.uFlags = TTF_SUBCLASS; ti.hwnd = hwnd; ti.uId = static_cast<UINT_PTR>(i + 1);
+                    ti.rect = tips[i].r; ti.lpszText = const_cast<wchar_t*>(tips[i].t);
+                    SendMessageW(g_hub.hwndTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+                }
+            }
             g_hub.hAppIcon = LoadAppIcon(false);
 
             NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
@@ -1309,6 +1397,8 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_hub.hBoldFont) { DeleteObject(g_hub.hBoldFont); g_hub.hBoldFont = nullptr; }
             if (g_hub.hTitleFont) { DeleteObject(g_hub.hTitleFont); g_hub.hTitleFont = nullptr; }
             if (g_hub.hSmallFont) { DeleteObject(g_hub.hSmallFont); g_hub.hSmallFont = nullptr; }
+            if (g_hub.hwndTooltip && IsWindow(g_hub.hwndTooltip)) { DestroyWindow(g_hub.hwndTooltip); g_hub.hwndTooltip = nullptr; }
+            if (g_hub.gdiplusToken) { Gdiplus::GdiplusShutdown(g_hub.gdiplusToken); g_hub.gdiplusToken = 0; }
             g_hub.hwnd = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
@@ -1400,8 +1490,7 @@ bool IsHubWindowOpen() {
 void OpenHubWindow(bool autoApplyPending) {
     InitHubPaths();
     if (IsHubWindowOpen()) {
-        ShowWindow(g_hub.hwnd, SW_RESTORE);
-        SetForegroundWindow(g_hub.hwnd);
+        ForceWindowToForeground(g_hub.hwnd);
         if (autoApplyPending) { LoadSettingsFromSystemAndIni(true); ApplyToggles(); }
         return;
     }

@@ -73,7 +73,7 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
 
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSession = WinHttpOpen(L"ShellBai-Updater/1.0.13", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"ShellBai-Updater/1.0.14", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return false;
 
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -203,7 +203,7 @@ void StartAsyncUpdateCheck(HWND notifyHwnd) {
     }).detach();
 }
 
-bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunchShellMode, std::wstring& outError) {
+bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunchShellMode, bool relaunchHub, std::wstring& outError) {
     if (info.exeDownloadUrl.empty()) { outError = L"Release does not contain a direct ShellBai.exe download URL."; return false; }
 
     std::string exeBytes;
@@ -245,22 +245,38 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
     wchar_t tempDir[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tempDir);
     fs::path scriptPath = fs::path(tempDir) / L"shellbai_self_update.cmd";
-    DWORD pid = GetCurrentProcessId();
 
     {
         std::ofstream bat(scriptPath, std::ios::out | std::ios::trunc);
         if (!bat.is_open()) { outError = L"Cannot create temporary updater script."; return false; }
         std::string exeUtf8 = currentExe.string();
         std::string stagedUtf8 = stagedExe.string();
+        std::string exeName = currentExe.filename().string();
+        std::string launchArgs;
+        if (relaunchShellMode) launchArgs += " --shell";
+        if (relaunchHub) launchArgs += " --hub";
+        launchArgs += " --updated";
         bat << "@echo off\n"
+            << "set /a tries=0\n"
             << ":waitloop\n"
-            << "tasklist /FI \"PID eq " << pid << "\" 2>NUL | find /I \"" << pid << "\" >NUL\n"
+            << "set /a tries+=1\n"
+            << "tasklist /FI \"IMAGENAME eq " << exeName << "\" 2>NUL | find /I \"" << exeName << "\" >NUL\n"
             << "if not errorlevel 1 (\n"
+            << "  if %tries% GEQ 4 (\n"
+            << "    taskkill /F /IM \"" << exeName << "\" >NUL 2>&1\n"
+            << "  )\n"
             << "  ping 127.0.0.1 -n 2 >NUL\n"
-            << "  goto waitloop\n"
+            << "  if %tries% LSS 12 goto waitloop\n"
             << ")\n"
-            << "move /Y \"" << stagedUtf8 << "\" \"" << exeUtf8 << "\" >NUL\n"
-            << "start \"\" \"" << exeUtf8 << "\"" << (relaunchShellMode ? " --shell" : "") << "\n"
+            << "set /a movetries=0\n"
+            << ":moveloop\n"
+            << "set /a movetries+=1\n"
+            << "move /Y \"" << stagedUtf8 << "\" \"" << exeUtf8 << "\" >NUL 2>&1\n"
+            << "if errorlevel 1 (\n"
+            << "  ping 127.0.0.1 -n 2 >NUL\n"
+            << "  if %movetries% LSS 8 goto moveloop\n"
+            << ")\n"
+            << "start \"\" \"" << exeUtf8 << "\"" << launchArgs << "\n"
             << "del \"%~f0\"\n";
     }
 

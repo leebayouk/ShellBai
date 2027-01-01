@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.13"
+#define SHELLBAI_VERSION_W L"1.0.14"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -129,6 +129,37 @@ inline bool IsProcessElevated() {
 
 inline void TrimProcessWorkingSet() {
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
+inline void ForceWindowToForeground(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd)) {
+        WINDOWPLACEMENT wp{sizeof(wp)};
+        if (GetWindowPlacement(hwnd, &wp)) {
+            if (wp.rcNormalPosition.right < -5000 || wp.rcNormalPosition.bottom < -5000) {
+                int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+                wp.rcNormalPosition = {80, 60, (sw > 680 ? sw - 80 : 600), (sh > 520 ? sh - 100 : 420)};
+                SetWindowPlacement(hwnd, &wp);
+            }
+        }
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
+
+    HWND fg = GetForegroundWindow();
+    DWORD curTid = GetCurrentThreadId();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    AllowSetForegroundWindow(ASFW_ANY);
+    bool attached = (fgTid && fgTid != curTid) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
+
+    BringWindowToTop(hwnd);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+
+    if (attached) AttachThreadInput(curTid, fgTid, FALSE);
 }
 
 void OpenHubWindow(bool autoApplyPending = false);
