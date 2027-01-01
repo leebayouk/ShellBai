@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.12"
+#define SHELLBAI_VERSION_W L"1.0.13"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -93,6 +93,24 @@ inline std::wstring GetExePath() {
 
 inline std::wstring GetExeDirectory() {
     return std::filesystem::path(GetExePath()).parent_path().wstring();
+}
+
+inline std::wstring GetConfigIniPath() {
+    namespace fs = std::filesystem;
+    fs::path legacy = fs::path(GetExeDirectory()) / L"ShellBai.ini";
+    PWSTR localApp = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+        fs::path root = fs::path(localApp) / L"ShellBai";
+        CoTaskMemFree(localApp);
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        fs::path target = root / L"ShellBai.ini";
+        if (!fs::exists(target, ec) && fs::exists(legacy, ec)) {
+            fs::copy_file(legacy, target, fs::copy_options::overwrite_existing, ec);
+        }
+        return target.wstring();
+    }
+    return legacy.wstring();
 }
 
 inline bool IsProcessElevated() {

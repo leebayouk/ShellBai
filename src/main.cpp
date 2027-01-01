@@ -1,3 +1,4 @@
+// sb-core-rev: leebayouk-win32
 #include "app_common.hpp"
 
 #include <commctrl.h>

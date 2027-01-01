@@ -26,6 +26,7 @@ constexpr int EXP_BAR_H = 28;
 constexpr int EXP_CONTENT_Y = EXP_BAR_Y + EXP_BAR_H + 6;
 constexpr int EXP_STATUS_H = 24;
 constexpr UINT WM_EXP_REFRESH_AFTER_OP = WM_APP + 77;
+constexpr UINT WM_EXP_SYNC_SCROLL = WM_APP + 78;
 
 constexpr COLORREF COL_BG = RGB(18, 21, 28);
 constexpr COLORREF COL_SURFACE = RGB(25, 30, 40);
@@ -51,6 +52,7 @@ enum ControlId : int {
     IDM_FILE_RENAME,
     IDM_FILE_DELETE,
     IDM_FILE_OPEN_TERMINAL,
+    IDM_FILE_OPEN_POWERSHELL,
     IDM_FILE_FOLDER_SIZE,
     IDM_FILE_PROPERTIES,
     IDM_FILE_COPY_PATH,
@@ -382,6 +384,7 @@ void ApplyFilterAndSort() {
     ListView_SetItemCountEx(g_exp.hwndList, static_cast<int>(g_exp.visibleIndices.size()), LVSICF_NOSCROLL);
     InvalidateRect(g_exp.hwndList, nullptr, FALSE);
     SyncThinScrollbars();
+    if (g_exp.hwndMain) PostMessageW(g_exp.hwndMain, WM_EXP_SYNC_SCROLL, 0, 0);
     UpdateStatusBar();
 }
 
@@ -966,16 +969,23 @@ ThinScrollData g_treeScrollData;
 
 void SyncThinScrollbars() {
     int sbW = GetSystemMetrics(SM_CXVSCROLL);
+    int sbH = GetSystemMetrics(SM_CYHSCROLL);
     if (g_exp.hwndListHost && g_exp.hwndList) {
         RECT hr{}; GetClientRect(g_exp.hwndListHost, &hr);
-        bool hasV = (GetWindowLongPtrW(g_exp.hwndList, GWL_STYLE) & WS_VSCROLL) != 0;
-        MoveWindow(g_exp.hwndList, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom, TRUE);
+        SCROLLINFO si{sizeof(si), SIF_ALL};
+        bool siNeedsV = GetScrollInfo(g_exp.hwndList, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin);
+        bool hasV = ((GetWindowLongPtrW(g_exp.hwndList, GWL_STYLE) & WS_VSCROLL) != 0) || siNeedsV;
+        bool hasH = (GetWindowLongPtrW(g_exp.hwndList, GWL_STYLE) & WS_HSCROLL) != 0;
+        MoveWindow(g_exp.hwndList, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom + (hasH ? sbH : 0), TRUE);
         if (g_exp.hwndListScroll) InvalidateRect(g_exp.hwndListScroll, nullptr, FALSE);
     }
     if (g_exp.hwndTreeHost && g_exp.hwndTree) {
         RECT hr{}; GetClientRect(g_exp.hwndTreeHost, &hr);
-        bool hasV = (GetWindowLongPtrW(g_exp.hwndTree, GWL_STYLE) & WS_VSCROLL) != 0;
-        MoveWindow(g_exp.hwndTree, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom, TRUE);
+        SCROLLINFO si{sizeof(si), SIF_ALL};
+        bool siNeedsV = GetScrollInfo(g_exp.hwndTree, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin);
+        bool hasV = ((GetWindowLongPtrW(g_exp.hwndTree, GWL_STYLE) & WS_VSCROLL) != 0) || siNeedsV;
+        bool hasH = (GetWindowLongPtrW(g_exp.hwndTree, GWL_STYLE) & WS_HSCROLL) != 0;
+        MoveWindow(g_exp.hwndTree, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom + (hasH ? sbH : 0), TRUE);
         if (g_exp.hwndTreeScroll) InvalidateRect(g_exp.hwndTreeScroll, nullptr, FALSE);
     }
 }
@@ -1022,7 +1032,8 @@ LRESULT CALLBACK ThinScrollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (GetScrollInfo(d->target, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin)) {
                     int range = (si.nMax - si.nMin) + 1;
                     int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
-                    int thumbH = std::clamp<int>((static_cast<int>(si.nPage) * (h - 4)) / std::max<int>(1, range), 26, std::max<int>(26, h - 4));
+                    int maxThumb = std::max<int>(28, std::min<int>(108, (h - 4) / 2));
+                    int thumbH = std::clamp<int>((static_cast<int>(si.nPage) * (h - 4)) / std::max<int>(1, range), 28, maxThumb);
                     int trackSpan = std::max<int>(1, (h - 4) - thumbH);
                     int pos = std::clamp<int>(si.nPos - si.nMin, 0, maxTop);
                     int thumbY = 2 + (pos * trackSpan) / maxTop;
@@ -1198,13 +1209,24 @@ void LayoutControls(int width, int height) {
 
     int treeTotalW = std::max<int>(40, splitX - 4);
     int listTotalW = std::max<int>(80, width - splitX - paneW - (showPane ? 14 : 9));
-    const int thinW = 8;
+    const int thinW = 10;
 
-    MoveWindow(g_exp.hwndTreeHost, 4, EXP_CONTENT_Y, std::max<int>(20, treeTotalW - thinW), contentH, TRUE);
-    MoveWindow(g_exp.hwndTreeScroll, 4 + std::max<int>(20, treeTotalW - thinW), EXP_CONTENT_Y, thinW, contentH, TRUE);
+    int treeHostW = std::max<int>(20, treeTotalW - thinW);
+    int listHostW = std::max<int>(40, listTotalW - thinW);
 
-    MoveWindow(g_exp.hwndListHost, splitX + 5, EXP_CONTENT_Y, std::max<int>(40, listTotalW - thinW), contentH, TRUE);
-    MoveWindow(g_exp.hwndListScroll, splitX + 5 + std::max<int>(40, listTotalW - thinW), EXP_CONTENT_Y, thinW, contentH, TRUE);
+    MoveWindow(g_exp.hwndTreeHost, 4, EXP_CONTENT_Y, treeHostW, contentH, TRUE);
+    MoveWindow(g_exp.hwndTreeScroll, 4 + treeHostW, EXP_CONTENT_Y, thinW, contentH, TRUE);
+
+    MoveWindow(g_exp.hwndListHost, splitX + 5, EXP_CONTENT_Y, listHostW, contentH, TRUE);
+    MoveWindow(g_exp.hwndListScroll, splitX + 5 + listHostW, EXP_CONTENT_Y, thinW, contentH, TRUE);
+
+    if (g_exp.hwndList) {
+        int c1 = ListView_GetColumnWidth(g_exp.hwndList, 1);
+        int c2 = ListView_GetColumnWidth(g_exp.hwndList, 2);
+        int c3 = ListView_GetColumnWidth(g_exp.hwndList, 3);
+        int nameW = std::max<int>(150, listHostW - c1 - c2 - c3 - 4);
+        ListView_SetColumnWidth(g_exp.hwndList, 0, nameW);
+    }
 
     SyncThinScrollbars();
     UpdateNavStates();
@@ -1418,7 +1440,7 @@ LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 enum class CtxIconKind {
     Cut, Copy, Paste, Rename, Delete,
-    Open, Extract, Archive, NewFolder, Terminal, FolderSize, CopyPath, Properties
+    Open, Extract, Archive, NewFolder, Terminal, PowerShell, FolderSize, CopyPath, Properties
 };
 
 struct CtxQuickBtn {
@@ -1515,6 +1537,15 @@ void DrawCtxIcon(Gdiplus::Graphics& g, CtxIconKind kind, float cx, float cy, boo
             g.DrawLine(&pen, cx - 1.0f, cy, cx - 3.4f, cy + 2.0f);
             g.DrawLine(&pen, cx + 0.6f, cy + 2.0f, cx + 3.6f, cy + 2.0f);
             break;
+        case CtxIconKind::PowerShell: {
+            Gdiplus::Pen psPen(hovered ? Gdiplus::Color(255, 86, 186, 255) : Gdiplus::Color(255, 76, 156, 238), 1.6f);
+            psPen.SetStartCap(Gdiplus::LineCapRound); psPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawRectangle(&psPen, cx - 5.6f, cy - 4.4f, 11.2f, 8.8f);
+            g.DrawLine(&psPen, cx - 3.2f, cy - 2.2f, cx - 0.6f, cy);
+            g.DrawLine(&psPen, cx - 0.6f, cy, cx - 3.2f, cy + 2.2f);
+            g.DrawLine(&psPen, cx + 0.8f, cy + 2.0f, cx + 3.8f, cy + 2.0f);
+            break;
+        }
         case CtxIconKind::FolderSize:
             g.DrawEllipse(&pen, cx - 5.2f, cy - 5.2f, 10.4f, 10.4f);
             g.DrawLine(&pen, cx, cy, cx, cy - 4.8f);
@@ -1722,7 +1753,8 @@ void ShowContextMenu(POINT screenPt) {
 
     addSep();
     addRow(IDM_FILE_NEW_FOLDER, CtxIconKind::NewFolder, L"New Folder", L"Ctrl+Shift+N");
-    addRow(IDM_FILE_OPEN_TERMINAL, CtxIconKind::Terminal, L"Terminal Here");
+    addRow(IDM_FILE_OPEN_TERMINAL, CtxIconKind::Terminal, L"Open in Terminal");
+    addRow(IDM_FILE_OPEN_POWERSHELL, CtxIconKind::PowerShell, L"Open in PowerShell");
     addRow(IDM_FILE_FOLDER_SIZE, CtxIconKind::FolderSize, L"Folder Size");
     addSep();
     addRow(IDM_FILE_COPY_PATH, CtxIconKind::CopyPath, L"Copy Path");
@@ -1777,6 +1809,12 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_exp.hwndMain = hwnd;
+            {
+                std::wstring ini = GetConfigIniPath();
+                g_exp.showHidden = GetPrivateProfileIntW(L"ExplorerBai", L"ShowHidden", 0, ini.c_str()) != 0;
+                g_exp.showPreview = GetPrivateProfileIntW(L"ExplorerBai", L"ShowPreview", 1, ini.c_str()) != 0;
+                g_exp.splitterX = std::clamp<int>(GetPrivateProfileIntW(L"ExplorerBai", L"SplitterX", 220, ini.c_str()), 140, 480);
+            }
             if (!g_exp.gdiplusToken) { Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&g_exp.gdiplusToken, &gsi, nullptr); }
             ApplyDarkModeToWindow(hwnd);
             g_exp.hBgBrush = CreateSolidBrush(COL_BG);
@@ -1877,6 +1915,7 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_EXP_REFRESH_AFTER_OP: LoadDirectory(g_exp.currentPath, false); return 0;
+        case WM_EXP_SYNC_SCROLL: SyncThinScrollbars(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -1992,7 +2031,19 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_VIEW_REFRESH: LoadDirectory(g_exp.currentPath, false); return 0;
                 case IDM_FILE_NEW_FOLDER: CreateNewFolder(); return 0;
                 case IDM_FILE_OPEN: OpenSelectedItem(); return 0;
-                case IDM_FILE_OPEN_TERMINAL: LaunchExplorerAsync(L"cmd.exe", L"", g_exp.currentPath); return 0;
+                case IDM_FILE_OPEN_TERMINAL: {
+                    auto sel = GetSelectedPaths();
+                    std::wstring dir = (sel.size() == 1 && fs::is_directory(sel.front())) ? sel.front() : g_exp.currentPath;
+                    LaunchExplorerAsync(L"cmd.exe", L"", dir);
+                    return 0;
+                }
+                case IDM_FILE_OPEN_POWERSHELL: {
+                    auto sel = GetSelectedPaths();
+                    std::wstring dir = (sel.size() == 1 && fs::is_directory(sel.front())) ? sel.front() : g_exp.currentPath;
+                    std::wstring args = L"-NoExit -Command \"Set-Location -LiteralPath '" + dir + L"'\"";
+                    LaunchExplorerAsync(L"powershell.exe", args, dir);
+                    return 0;
+                }
                 case IDM_FILE_FOLDER_SIZE: CalculateFolderSizeOnDemand(); return 0;
                 case IDM_FILE_CUT: CopyOrCutSelectedToClipboard(true); return 0;
                 case IDM_FILE_COPY: CopyOrCutSelectedToClipboard(false); return 0;
@@ -2082,7 +2133,16 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
 
-        case WM_DESTROY:
+        case WM_DESTROY: {
+            std::wstring ini = GetConfigIniPath();
+            WritePrivateProfileStringW(L"ExplorerBai", L"ShowHidden", g_exp.showHidden ? L"1" : L"0", ini.c_str());
+            WritePrivateProfileStringW(L"ExplorerBai", L"ShowPreview", g_exp.showPreview ? L"1" : L"0", ini.c_str());
+            WritePrivateProfileStringW(L"ExplorerBai", L"SplitterX", std::to_wstring(g_exp.splitterX).c_str(), ini.c_str());
+            RECT wr{};
+            if (!IsIconic(hwnd) && GetWindowRect(hwnd, &wr)) {
+                WritePrivateProfileStringW(L"ExplorerBai", L"Width", std::to_wstring(wr.right - wr.left).c_str(), ini.c_str());
+                WritePrivateProfileStringW(L"ExplorerBai", L"Height", std::to_wstring(wr.bottom - wr.top).c_str(), ini.c_str());
+            }
             if (g_exp.hFont) { DeleteObject(g_exp.hFont); g_exp.hFont = nullptr; }
             if (g_exp.hSmallFont && g_exp.hSmallFont != g_exp.hFont) { DeleteObject(g_exp.hSmallFont); g_exp.hSmallFont = nullptr; }
             if (g_exp.hBgBrush) { DeleteObject(g_exp.hBgBrush); g_exp.hBgBrush = nullptr; }
@@ -2101,6 +2161,7 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
             return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -2130,8 +2191,11 @@ void OpenExplorerAtPath(const std::wstring& path) {
     }
 
     std::wstring initPath = path;
+    std::wstring ini = GetConfigIniPath();
+    int ew = std::clamp<int>(GetPrivateProfileIntW(L"ExplorerBai", L"Width", 1080, ini.c_str()), 680, 2400);
+    int eh = std::clamp<int>(GetPrivateProfileIntW(L"ExplorerBai", L"Height", 680, ini.c_str()), 420, 1600);
     HWND hwnd = CreateWindowExW(0, L"ExplorerBaiMainWindow", L"ExplorerBai", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1080, 680, nullptr, nullptr, hInst, &initPath);
+        CW_USEDEFAULT, CW_USEDEFAULT, ew, eh, nullptr, nullptr, hInst, &initPath);
     if (hwnd) { ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); }
 }
 

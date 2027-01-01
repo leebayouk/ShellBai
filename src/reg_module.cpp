@@ -587,7 +587,13 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
 
-        case WM_DESTROY:
+        case WM_DESTROY: {
+            RECT wr{};
+            if (!IsIconic(hwnd) && GetWindowRect(hwnd, &wr)) {
+                std::wstring ini = GetConfigIniPath();
+                WritePrivateProfileStringW(L"RegBai", L"Width", std::to_wstring(wr.right - wr.left).c_str(), ini.c_str());
+                WritePrivateProfileStringW(L"RegBai", L"Height", std::to_wstring(wr.bottom - wr.top).c_str(), ini.c_str());
+            }
             if (g_reg.hFont) { DeleteObject(g_reg.hFont); g_reg.hFont = nullptr; }
             if (g_reg.hSmallFont && g_reg.hSmallFont != g_reg.hFont) { DeleteObject(g_reg.hSmallFont); g_reg.hSmallFont = nullptr; }
             if (g_reg.hBgBrush) { DeleteObject(g_reg.hBgBrush); g_reg.hBgBrush = nullptr; }
@@ -597,6 +603,7 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
             return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -620,8 +627,11 @@ void OpenRegWindow() {
         registered = true;
     }
 
+    std::wstring ini = GetConfigIniPath();
+    int rw = std::clamp<int>(GetPrivateProfileIntW(L"RegBai", L"Width", 1020, ini.c_str()), 640, 2400);
+    int rh = std::clamp<int>(GetPrivateProfileIntW(L"RegBai", L"Height", 640, ini.c_str()), 420, 1600);
     HWND hwnd = CreateWindowExW(0, L"RegBaiMainWindow", L"RegBai - Registry Editor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1020, 640, nullptr, nullptr, hInst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, rw, rh, nullptr, nullptr, hInst, nullptr);
     if (hwnd) { ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); }
 }
 

@@ -1,11 +1,10 @@
-# ShellBai v1.0.12
+# ShellBai v1.0.13
 
 A single-executable, single-process native Win32 C++20 Windows 10 shell replacement and utility suite built for minimal RAM and background overhead.
 
-## What's New in v1.0.12
-- **Full `ExplorerBai` Keyboard Shortcuts:** Added `Ctrl+A` (Select All), reliable `Ctrl+C`/`Ctrl+X`/`Ctrl+V` anywhere in the file view, `Shift+Delete` (permanent delete), `Ctrl+Shift+C` (Copy Path), `Ctrl+Shift+N` (New Folder), `Ctrl+H` (Toggle Hidden), `Ctrl+Tab`/`Ctrl+Shift+Tab` (Switch Tabs), `Alt+D`/`F4` (Address Bar), `F3`/`Ctrl+F` (Search), `F2` (Rename), `F5`/`Ctrl+R` (Refresh), `Alt+Enter` (Properties), and `Ctrl+A` inside Address & Search bars.
-- **Sleek Thin Dark Scrollbars in `ExplorerBai`:** Replaced the chunky 17px Win32 scrollbars on both the File List and Navigation Tree with custom 4px-to-6px anti-aliased dark scrollbars supporting click-track, smooth thumb drag, and full mouse-wheel sync.
-- **Working `Fn` Volume Media Keys:** Handles `VK_VOLUME_MUTE`, `VK_VOLUME_DOWN`, `VK_VOLUME_UP`, and `WM_APPCOMMAND` natively when `explorer.exe` is stopped (so `Fn + F1/F2/F3` adjusts system volume with an on-screen toast readout).
-- **Fixed Desktop Icon Drag-and-Drop:** Fixed the `ReleaseCapture()` / `WM_CAPTURECHANGED` race condition in `DesktopHostProc` so Desktop icons snap cleanly into any target area and persist across restarts.
-- **Built-In Lightweight `Alt + Tab` Switcher (Fixes Fullscreen Game Switching):** Intercepts `Alt + Tab` / `Alt + Shift + Tab` in Full Shell mode with a compact dark icon switcher, cleanly minimizes fullscreen games (such as Geometry Dash) when switching to a browser, restores minimized windows, and brings the target app to the foreground reliably.
-- **Tighter Taskbar & Tray Spacing:** Reduced taskbar app icon slots to 38px (1px gap) and tray app icon slots to 20px with snug Network, Volume, and Clock alignment.
+## What's New in v1.0.13
+- **Fixed `Fn` Volume Keys (Triple-Layer Support):** Intercepts hardware and OEM-injected `Fn` volume keys via `WH_KEYBOARD_LL`, `SHELLHOOK` (`HSHELL_APPCOMMAND`), and Raw Input HID Consumer Control (`0x0C` / `0x01`, `RIDEV_INPUTSINK`) with cross-source deduplication so `Fn + F1/F2/F3` works reliably on laptops and desktop keyboards.
+- **Instant Windows Key & Responsive Taskbar:** Fixed a shortcut-reload bug that was re-scanning all Start Menu icons on every Windows key press, removed forced working-set paging from `CloseAllPopups`, added `WA_INACTIVE` toggle debounce so clicking Start cleanly closes the menu instead of reopening it, and made non-drag taskbar buttons fire immediately on `WM_LBUTTONDOWN`.
+- **Organized, Zero-Allocation Windows 10 Start Menu:** Groups standalone apps alphabetically with A-Z headers, adds inline expandable/collapsible **Folders** with chevrons, ranked instant search across all apps, right-click **Run as Administrator** / **Pin to Taskbar** / **Open Folder in ExplorerBai**, cached back-buffer rendering, and a sleek thin draggable scrollbar.
+- **Open in PowerShell & Thinner Draggable Scrollbar in `ExplorerBai`:** Added **Open in PowerShell** to the compact right-click menu, fixed `SyncThinScrollbars` with deferred layout sync and `Name` column auto-fitting so the stock 17px scrollbar never peeks through, and tuned the thin scrollbar pill (4px/6px visual, 10px grab target, compact capped thumb height).
+- **Persistent Settings Storage (`%LocalAppData%\ShellBai\ShellBai.ini`):** Unified all Hub, Taskbar, Desktop, ExplorerBai, and RegBai settings into `%LocalAppData%\ShellBai\ShellBai.ini` (with automatic migration from any legacy `ShellBai.ini` next to the `.exe`), so your settings stay saved across updates, folder moves, and non-admin sessions.

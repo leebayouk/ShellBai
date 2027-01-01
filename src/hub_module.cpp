@@ -175,7 +175,7 @@ const ThemePalette& Palette() {
 void InitHubPaths() {
     if (g_hub.pathsInit) return;
     g_hub.exeDir = GetExeDirectory();
-    g_hub.iniPath = (fs::path(g_hub.exeDir) / L"ShellBai.ini").wstring();
+    g_hub.iniPath = GetConfigIniPath();
 
     // Use %LocalAppData%\ShellBai so non-admin backups & defaults always succeed without permission errors
     PWSTR localApp = nullptr;

@@ -83,6 +83,9 @@ enum ShellControlId : int {
     IDM_START_LOCK,
     IDM_START_RESTART,
     IDM_START_SHUTDOWN,
+    IDM_START_ITEM_RUN_ADMIN = 6171,
+    IDM_START_ITEM_PIN,
+    IDM_START_ITEM_OPEN_DIR,
 
     IDM_DESK_OPEN = 6201,
     IDM_DESK_REFRESH,
@@ -182,8 +185,19 @@ struct AppShortcut {
     std::wstring name;
     std::wstring nameLower;
     std::wstring path;
+    std::wstring folderName;
     HICON hIcon = nullptr;
     bool isFolder = false;
+};
+
+enum class StartRowKind { Header, Folder, App };
+
+struct StartDisplayRow {
+    StartRowKind kind = StartRowKind::App;
+    int shortcutIdx = -1;
+    std::wstring label;
+    bool expanded = false;
+    bool indented = false;
 };
 
 struct DesktopEntry {
@@ -296,10 +310,26 @@ struct ShellState {
     int barBufH = 0;
     int trayPollTick = 0;
     std::wstring toastText;
-    int startHoverTile = -1;
     int startHoverRail = -1;
-    std::vector<size_t> startFiltered;
+    bool startScrollHover = false;
+    bool startScrollDrag = false;
+    int startScrollDragOff = 0;
+    int startThumbTop = 0;
+    int startThumbH = 0;
+    int startCtxShortcutIdx = -1;
+    HDC startBufDC = nullptr;
+    HBITMAP startBufBmp = nullptr;
+    HGDIOBJ startBufOld = nullptr;
+    int startBufW = 0;
+    int startBufH = 0;
+    std::vector<std::wstring> expandedFolders;
+    std::vector<StartDisplayRow> startRows;
     std::vector<StartRailBtn> startRail;
+    UINT msgShellHook = 0;
+    HWND lastPopupHiddenHwnd = nullptr;
+    ULONGLONG lastPopupHiddenTick = 0;
+    ULONGLONG lastVolTick = 0;
+    int lastVolSource = 0;
 
     std::wstring iniPath;
     bool enableStartMenu = true;
@@ -391,21 +421,23 @@ void SetStockTaskbarVisible(bool visible) {
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        bool ownsShell = (g_shell.hwndTrayHost != nullptr) || (FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr);
+
+        if ((wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && ownsShell && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+            if (kb->vkCode == VK_VOLUME_MUTE || kb->vkCode == VK_VOLUME_DOWN || kb->vkCode == VK_VOLUME_UP) {
+                PostMessageW(g_shell.hwndBar, WM_SHELLBAI_VOLUME_KEY, static_cast<WPARAM>(kb->vkCode), 1);
+                return 1;
+            }
+        }
+
         if (kb->flags & LLKHF_INJECTED) {
             return CallNextHookEx(g_shell.hKbHook, nCode, wp, lp);
         }
         bool isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
         bool isAltKey = (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU);
-        bool ownsShell = (g_shell.hwndTrayHost != nullptr);
 
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
             if (isAltKey) g_shell.altKeyDown = true;
-
-            if (ownsShell && g_shell.hwndBar && IsWindow(g_shell.hwndBar) &&
-                (kb->vkCode == VK_VOLUME_MUTE || kb->vkCode == VK_VOLUME_DOWN || kb->vkCode == VK_VOLUME_UP)) {
-                PostMessageW(g_shell.hwndBar, WM_SHELLBAI_VOLUME_KEY, static_cast<WPARAM>(kb->vkCode), 0);
-                return 1;
-            }
 
             if (ownsShell && g_shell.hwndBar && IsWindow(g_shell.hwndBar) && kb->vkCode == VK_TAB) {
                 bool altHeld = g_shell.altKeyDown || ((kb->flags & LLKHF_ALTDOWN) != 0);
@@ -479,9 +511,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 void CloseAllPopups() {
     for (HWND p : {g_shell.hwndStartPopup, g_shell.hwndSearchPopup, g_shell.hwndClipPopup,
                    g_shell.hwndVolPopup, g_shell.hwndCalPopup}) {
-        if (p) ShowWindow(p, SW_HIDE);
+        if (p && IsWindowVisible(p)) ShowWindow(p, SW_HIDE);
     }
-    TrimProcessWorkingSet();
 }
 
 std::wstring GetUserProfileDir() {
@@ -748,7 +779,7 @@ void SyncClipListener() {
 }
 
 void ReloadShellConfig() {
-    g_shell.iniPath = (fs::path(GetExeDirectory()) / L"ShellBai.ini").wstring();
+    g_shell.iniPath = GetConfigIniPath();
     g_shell.enableStartMenu = GetPrivateProfileIntW(L"Modules", L"StartMenu", 1, g_shell.iniPath.c_str()) != 0;
     g_shell.enableQuickSearch = GetPrivateProfileIntW(L"Modules", L"QuickSearch", 1, g_shell.iniPath.c_str()) != 0;
     g_shell.enableTrayFlyouts = GetPrivateProfileIntW(L"Modules", L"TrayFlyouts", 1, g_shell.iniPath.c_str()) != 0;
@@ -2042,7 +2073,7 @@ void ClearShortcuts() {
     g_shell.shortcuts.clear();
 }
 
-void ScanFolderShortcuts(const fs::path& root, int maxDepth, std::vector<AppShortcut>& out) {
+void ScanFolderShortcuts(const fs::path& root, int maxDepth, const std::wstring& parentFolder, std::vector<AppShortcut>& out) {
     if (maxDepth < 0 || !fs::exists(root)) return;
     std::error_code ec;
     for (auto it = fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
@@ -2050,20 +2081,24 @@ void ScanFolderShortcuts(const fs::path& root, int maxDepth, std::vector<AppShor
         const auto& p = it->path();
         if (it->is_directory(ec)) {
             std::wstring fname = p.filename().wstring();
-            if (!fname.empty() && maxDepth == 2) {
+            if (fname.empty() || _wcsicmp(fname.c_str(), L"Startup") == 0) continue;
+            if (parentFolder.empty()) {
                 SHFILEINFOW sfi{}; HICON ic = nullptr;
                 if (SHGetFileInfoW(p.c_str(), FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) ic = sfi.hIcon;
-                out.push_back(AppShortcut{fname, ToLower(fname), p.wstring(), ic, true});
+                out.push_back(AppShortcut{fname, ToLower(fname), p.wstring(), L"", ic, true});
+                ScanFolderShortcuts(p, maxDepth - 1, fname, out);
+            } else {
+                ScanFolderShortcuts(p, maxDepth - 1, parentFolder, out);
             }
-            ScanFolderShortcuts(p, maxDepth - 1, out);
         } else if (it->is_regular_file(ec)) {
             std::wstring ext = ToLower(p.extension().wstring());
             if (ext == L".lnk" || ext == L".exe" || ext == L".url") {
                 std::wstring stem = p.stem().wstring();
-                if (!stem.empty()) {
+                std::wstring stemLow = ToLower(stem);
+                if (!stem.empty() && stemLow.find(L"uninstall") == std::wstring::npos) {
                     SHFILEINFOW sfi{}; HICON ic = nullptr;
                     if (SHGetFileInfoW(p.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) ic = sfi.hIcon;
-                    out.push_back(AppShortcut{stem, ToLower(stem), p.wstring(), ic, false});
+                    out.push_back(AppShortcut{stem, stemLow, p.wstring(), parentFolder, ic, false});
                 }
             }
         }
@@ -2081,18 +2116,27 @@ void StartAsyncShortcutPreload() {
         for (const auto& fid : folders) {
             PWSTR p = nullptr;
             if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &p)) && p) {
-                ScanFolderShortcuts(p, 2, *list);
+                ScanFolderShortcuts(p, 2, L"", *list);
                 CoTaskMemFree(p);
             }
         }
         std::sort(list->begin(), list->end(), [](const AppShortcut& a, const AppShortcut& b) {
             if (a.isFolder != b.isFolder) return a.isFolder > b.isFolder;
-            return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+            int cmp = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
+            if (cmp != 0) return cmp < 0;
+            return StrCmpLogicalW(a.folderName.c_str(), b.folderName.c_str()) < 0;
         });
         std::vector<AppShortcut> dedup;
         dedup.reserve(list->size());
         for (auto& s : *list) {
-            if (!dedup.empty() && dedup.back().nameLower == s.nameLower) {
+            bool dup = false;
+            for (const auto& ex : dedup) {
+                if (ex.isFolder == s.isFolder && ex.nameLower == s.nameLower &&
+                    _wcsicmp(ex.folderName.c_str(), s.folderName.c_str()) == 0) {
+                    dup = true; break;
+                }
+            }
+            if (dup) {
                 if (s.hIcon) DestroyIcon(s.hIcon);
             } else {
                 dedup.push_back(std::move(s));
@@ -2541,18 +2585,52 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
 }
 
 void TogglePopup(HWND popup, int x, int y, int w, int h) {
+    if (!popup) return;
     bool wasVisible = IsWindowVisible(popup) != FALSE;
+    bool justClosed = (!wasVisible && g_shell.lastPopupHiddenHwnd == popup && (GetTickCount64() - g_shell.lastPopupHiddenTick) < 220);
+    g_shell.lastPopupHiddenHwnd = nullptr;
     CloseAllPopups();
-    if (!wasVisible) {
-        SetWindowPos(popup, HWND_TOPMOST, std::max(0, x), std::max(0, y), w, h, SWP_SHOWWINDOW);
+    if (!wasVisible && !justClosed) {
+        HWND fg = GetForegroundWindow();
+        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        DWORD curTid = GetCurrentThreadId();
+        AllowSetForegroundWindow(GetCurrentProcessId());
+        bool attached = (fgTid && fgTid != curTid) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
+        SetWindowPos(popup, HWND_TOPMOST, std::max<int>(0, x), std::max<int>(0, y), w, h, SWP_SHOWWINDOW);
         SetForegroundWindow(popup);
+        if (attached) AttachThreadInput(curTid, fgTid, FALSE);
     }
 }
 
-// ==============================================================================
-// Redesigned Windows 10 Style Dark Start Menu (520x460, double-buffered)
-// ==============================================================================
-void FilterStartApps() {
+void FreeStartMenuBackBuffer() {
+    if (g_shell.startBufDC) {
+        if (g_shell.startBufOld) SelectObject(g_shell.startBufDC, g_shell.startBufOld);
+        DeleteDC(g_shell.startBufDC);
+        g_shell.startBufDC = nullptr;
+        g_shell.startBufOld = nullptr;
+    }
+    if (g_shell.startBufBmp) { DeleteObject(g_shell.startBufBmp); g_shell.startBufBmp = nullptr; }
+    g_shell.startBufW = g_shell.startBufH = 0;
+}
+
+bool IsStartFolderExpanded(const std::wstring& folderName) {
+    for (const auto& f : g_shell.expandedFolders) {
+        if (_wcsicmp(f.c_str(), folderName.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+void ToggleStartFolderExpanded(const std::wstring& folderName) {
+    for (auto it = g_shell.expandedFolders.begin(); it != g_shell.expandedFolders.end(); ++it) {
+        if (_wcsicmp(it->c_str(), folderName.c_str()) == 0) {
+            g_shell.expandedFolders.erase(it);
+            return;
+        }
+    }
+    g_shell.expandedFolders.push_back(folderName);
+}
+
+void FilterStartApps(bool preserveScroll = false) {
     std::wstring q;
     if (g_shell.startSearchEdit) {
         int len = GetWindowTextLengthW(g_shell.startSearchEdit);
@@ -2560,15 +2638,97 @@ void FilterStartApps() {
         if (len > 0) GetWindowTextW(g_shell.startSearchEdit, q.data(), len + 1);
     }
     std::wstring qLow = ToLower(q);
-    g_shell.startFiltered.clear();
-    for (size_t i = 0; i < g_shell.shortcuts.size(); ++i) {
-        if (qLow.empty() || g_shell.shortcuts[i].nameLower.find(qLow) != std::wstring::npos) {
-            g_shell.startFiltered.push_back(i);
+    g_shell.startRows.clear();
+
+    if (!qLow.empty()) {
+        std::vector<int> startsWith, contains;
+        for (size_t i = 0; i < g_shell.shortcuts.size(); ++i) {
+            const auto& s = g_shell.shortcuts[i];
+            if (s.isFolder) continue;
+            size_t pos = s.nameLower.find(qLow);
+            if (pos == 0) startsWith.push_back(static_cast<int>(i));
+            else if (pos != std::wstring::npos) contains.push_back(static_cast<int>(i));
+        }
+        g_shell.startRows.push_back(StartDisplayRow{StartRowKind::Header, -1, L"SEARCH RESULTS", false, false});
+        for (int idx : startsWith) g_shell.startRows.push_back(StartDisplayRow{StartRowKind::App, idx, g_shell.shortcuts[static_cast<size_t>(idx)].name, false, false});
+        for (int idx : contains) g_shell.startRows.push_back(StartDisplayRow{StartRowKind::App, idx, g_shell.shortcuts[static_cast<size_t>(idx)].name, false, false});
+    } else {
+        wchar_t lastLetter = 0;
+        bool addedAppsHdr = false;
+        for (size_t i = 0; i < g_shell.shortcuts.size(); ++i) {
+            const auto& s = g_shell.shortcuts[i];
+            if (s.isFolder || !s.folderName.empty()) continue;
+            if (!addedAppsHdr) {
+                g_shell.startRows.push_back(StartDisplayRow{StartRowKind::Header, -1, L"APPS", false, false});
+                addedAppsHdr = true;
+            }
+            wchar_t ch = s.name.empty() ? L'#' : static_cast<wchar_t>(std::towupper(s.name[0]));
+            if (ch < L'A' || ch > L'Z') ch = L'#';
+            if (ch != lastLetter) {
+                lastLetter = ch;
+                g_shell.startRows.push_back(StartDisplayRow{StartRowKind::Header, -1, std::wstring(1, ch), false, false});
+            }
+            g_shell.startRows.push_back(StartDisplayRow{StartRowKind::App, static_cast<int>(i), s.name, false, false});
+        }
+
+        bool addedFoldersHdr = false;
+        for (size_t i = 0; i < g_shell.shortcuts.size(); ++i) {
+            const auto& f = g_shell.shortcuts[i];
+            if (!f.isFolder) continue;
+
+            std::vector<int> children;
+            for (size_t j = 0; j < g_shell.shortcuts.size(); ++j) {
+                const auto& c = g_shell.shortcuts[j];
+                if (!c.isFolder && !c.folderName.empty() && _wcsicmp(c.folderName.c_str(), f.name.c_str()) == 0) {
+                    children.push_back(static_cast<int>(j));
+                }
+            }
+            if (children.empty()) continue;
+
+            if (!addedFoldersHdr) {
+                g_shell.startRows.push_back(StartDisplayRow{StartRowKind::Header, -1, L"FOLDERS", false, false});
+                addedFoldersHdr = true;
+            }
+            bool exp = IsStartFolderExpanded(f.name);
+            g_shell.startRows.push_back(StartDisplayRow{StartRowKind::Folder, static_cast<int>(i), f.name, exp, false});
+            if (exp) {
+                for (int cIdx : children) {
+                    g_shell.startRows.push_back(StartDisplayRow{StartRowKind::App, cIdx, g_shell.shortcuts[static_cast<size_t>(cIdx)].name, false, true});
+                }
+            }
         }
     }
-    g_shell.startScroll = 0;
-    g_shell.startSelectedIdx = 0;
+
+    const int maxVisible = 13;
+    int maxScroll = std::max<int>(0, static_cast<int>(g_shell.startRows.size()) - maxVisible);
+    if (!preserveScroll) {
+        g_shell.startScroll = 0;
+        g_shell.startSelectedIdx = -1;
+        for (size_t i = 0; i < g_shell.startRows.size(); ++i) {
+            if (g_shell.startRows[i].kind != StartRowKind::Header) { g_shell.startSelectedIdx = static_cast<int>(i); break; }
+        }
+    } else {
+        g_shell.startScroll = std::clamp<int>(g_shell.startScroll, 0, maxScroll);
+        if (g_shell.startSelectedIdx >= static_cast<int>(g_shell.startRows.size())) {
+            g_shell.startSelectedIdx = std::max<int>(0, static_cast<int>(g_shell.startRows.size()) - 1);
+        }
+    }
     if (g_shell.hwndStartPopup) InvalidateRect(g_shell.hwndStartPopup, nullptr, FALSE);
+}
+
+void ActivateStartRow(int rowIdx) {
+    if (rowIdx < 0 || static_cast<size_t>(rowIdx) >= g_shell.startRows.size()) return;
+    const auto& row = g_shell.startRows[static_cast<size_t>(rowIdx)];
+    if (row.kind == StartRowKind::Header || row.shortcutIdx < 0 || static_cast<size_t>(row.shortcutIdx) >= g_shell.shortcuts.size()) return;
+    const auto& sc = g_shell.shortcuts[static_cast<size_t>(row.shortcutIdx)];
+    if (row.kind == StartRowKind::Folder) {
+        ToggleStartFolderExpanded(sc.name);
+        FilterStartApps(true);
+    } else {
+        std::wstring target = sc.path;
+        CloseAllPopups();
+        LaunchPath(target);
+    }
 }
 
 void PaintStartMenu(HWND hwnd, HDC hdc) {
@@ -2576,15 +2736,20 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_shell.startBufDC || g_shell.startBufW != w || g_shell.startBufH != h) {
+        FreeStartMenuBackBuffer();
+        g_shell.startBufDC = CreateCompatibleDC(hdc);
+        g_shell.startBufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_shell.startBufOld = SelectObject(g_shell.startBufDC, g_shell.startBufBmp);
+        g_shell.startBufW = w;
+        g_shell.startBufH = h;
+    }
+    HDC mem = g_shell.startBufDC;
 
     HBRUSH bg = CreateSolidBrush(RGB(18, 22, 30));
     FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
-    // Slim left rail (48px)
     RECT railRc{0, 0, 48, h};
     HBRUSH railBr = CreateSolidBrush(RGB(13, 16, 22));
     FillRect(mem, &railRc, railBr);
@@ -2621,28 +2786,26 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
             Gdiplus::SolidBrush fillBr(col);
 
             switch (rb.id) {
-                case 1: { // Smooth rounded Folder icon
+                case 1: {
                     Gdiplus::Color fCol = hov ? Gdiplus::Color(255, 255, 214, 96) : Gdiplus::Color(255, 238, 194, 76);
                     Gdiplus::SolidBrush fb(fCol);
                     g.FillRectangle(&fb, cx - 7.5f, cy - 5.5f, 6.0f, 3.0f);
                     g.FillRectangle(&fb, cx - 7.5f, cy - 3.0f, 15.0f, 9.0f);
                     break;
                 }
-                case 2: { // Smooth Registry 2x2 tiles
+                case 2:
                     g.DrawRectangle(&pen, cx - 6.5f, cy - 6.5f, 5.0f, 5.0f);
                     g.DrawRectangle(&pen, cx + 1.5f, cy - 6.5f, 5.0f, 5.0f);
                     g.DrawRectangle(&pen, cx - 6.5f, cy + 1.5f, 5.0f, 5.0f);
                     g.DrawRectangle(&pen, cx + 1.5f, cy + 1.5f, 5.0f, 5.0f);
                     break;
-                }
-                case 3: { // Smooth Hub sliders
+                case 3:
                     g.DrawLine(&pen, cx - 7.0f, cy - 3.5f, cx + 7.0f, cy - 3.5f);
                     g.DrawLine(&pen, cx - 7.0f, cy + 3.5f, cx + 7.0f, cy + 3.5f);
                     g.FillEllipse(&fillBr, cx - 4.0f, cy - 6.2f, 5.4f, 5.4f);
                     g.FillEllipse(&fillBr, cx - 1.2f, cy + 0.8f, 5.4f, 5.4f);
                     break;
-                }
-                case 4: { // Smooth Task Manager pulse wave
+                case 4: {
                     Gdiplus::PointF pts[6] = {
                         {cx - 7.5f, cy + 0.5f}, {cx - 3.8f, cy + 0.5f}, {cx - 1.2f, cy - 5.5f},
                         {cx + 1.8f, cy + 5.5f}, {cx + 4.4f, cy + 0.5f}, {cx + 7.5f, cy + 0.5f}
@@ -2650,65 +2813,109 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
                     g.DrawLines(&pen, pts, 6);
                     break;
                 }
-                case 5: { // Smooth Terminal >_ icon
+                case 5: {
                     g.DrawRectangle(&pen, cx - 7.5f, cy - 5.5f, 15.0f, 11.0f);
                     Gdiplus::PointF chev[3] = {{cx - 4.5f, cy - 2.5f}, {cx - 1.5f, cy + 0.0f}, {cx - 4.5f, cy + 2.5f}};
                     g.DrawLines(&pen, chev, 3);
                     g.DrawLine(&pen, cx + 0.5f, cy + 2.5f, cx + 4.5f, cy + 2.5f);
                     break;
                 }
-                case 6: { // Smooth Padlock icon
+                case 6:
                     g.DrawArc(&pen, cx - 3.5f, cy - 7.5f, 7.0f, 7.0f, 180.0f, 180.0f);
                     g.DrawRectangle(&pen, cx - 5.5f, cy - 2.0f, 11.0f, 8.0f);
                     break;
-                }
-                case 7: { // Smooth Restart circular arrow
+                case 7: {
                     g.DrawArc(&pen, cx - 6.0f, cy - 6.0f, 12.0f, 12.0f, 35.0f, 290.0f);
                     Gdiplus::PointF head[3] = {{cx + 2.2f, cy - 6.2f}, {cx + 5.8f, cy - 3.0f}, {cx + 1.8f, cy - 2.0f}};
                     g.DrawLines(&pen, head, 3);
                     break;
                 }
-                case 8: { // Smooth Power icon
+                case 8:
                     g.DrawArc(&pen, cx - 6.0f, cy - 5.0f, 12.0f, 12.0f, -55.0f, 290.0f);
                     g.DrawLine(&pen, cx, cy - 7.5f, cx, cy - 0.5f);
                     break;
+            }
+        }
+
+        const int rowH = 30;
+        const int listTop = 46;
+        const int listRight = w - 16;
+        const int maxVisible = (h - listTop - 8) / rowH;
+
+        for (int i = 0; i < maxVisible; ++i) {
+            int idx = g_shell.startScroll + i;
+            if (idx < 0 || static_cast<size_t>(idx) >= g_shell.startRows.size()) break;
+            const auto& row = g_shell.startRows[static_cast<size_t>(idx)];
+            RECT rowRc{56, listTop + i * rowH, listRight, listTop + (i + 1) * rowH - 2};
+
+            if (row.kind == StartRowKind::Header) {
+                SelectObject(mem, g_shell.hBoldFont);
+                SetTextColor(mem, RGB(0, 184, 230));
+                RECT hdrRc{rowRc.left + 6, rowRc.top + 4, rowRc.right, rowRc.bottom};
+                DrawTextW(mem, row.label.c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                continue;
+            }
+
+            bool isSel = (idx == g_shell.startSelectedIdx);
+            bool isHov = (i == g_shell.startHoverApp);
+            if (isSel || isHov) {
+                Gdiplus::GraphicsPath rp;
+                AddRoundedRectPath(rp, static_cast<float>(rowRc.left), static_cast<float>(rowRc.top),
+                    static_cast<float>(rowRc.right - rowRc.left), static_cast<float>(rowRc.bottom - rowRc.top), 6.0f);
+                Gdiplus::SolidBrush hb(isSel ? Gdiplus::Color(255, 38, 50, 68) : Gdiplus::Color(255, 29, 37, 50));
+                g.FillPath(&hb, &rp);
+                if (isSel) {
+                    Gdiplus::SolidBrush ac(Gdiplus::Color(255, 0, 198, 248));
+                    g.FillRectangle(&ac, static_cast<float>(rowRc.left), static_cast<float>(rowRc.top + 5), 3.0f, static_cast<float>(rowRc.bottom - rowRc.top - 10));
+                }
+            }
+
+            int indent = row.indented ? 18 : 0;
+            HICON ic = (row.shortcutIdx >= 0 && static_cast<size_t>(row.shortcutIdx) < g_shell.shortcuts.size())
+                       ? g_shell.shortcuts[static_cast<size_t>(row.shortcutIdx)].hIcon : nullptr;
+            if (ic) DrawIconEx(mem, rowRc.left + 8 + indent, rowRc.top + 6, ic, 16, 16, 0, nullptr, DI_NORMAL);
+
+            SelectObject(mem, g_shell.hFont);
+            SetTextColor(mem, row.kind == StartRowKind::Folder ? RGB(242, 208, 114) : RGB(236, 242, 248));
+            RECT tr{rowRc.left + 30 + indent, rowRc.top, rowRc.right - (row.kind == StartRowKind::Folder ? 24 : 6), rowRc.bottom};
+            DrawTextW(mem, row.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            if (row.kind == StartRowKind::Folder) {
+                Gdiplus::Pen chevPen(Gdiplus::Color(255, 148, 164, 186), 1.6f);
+                chevPen.SetStartCap(Gdiplus::LineCapRound); chevPen.SetEndCap(Gdiplus::LineCapRound);
+                float cx = static_cast<float>(rowRc.right - 12);
+                float cy = (rowRc.top + rowRc.bottom) * 0.5f;
+                if (row.expanded) {
+                    Gdiplus::PointF pts[3] = {{cx - 3.5f, cy - 1.5f}, {cx, cy + 2.5f}, {cx + 3.5f, cy - 1.5f}};
+                    g.DrawLines(&chevPen, pts, 3);
+                } else {
+                    Gdiplus::PointF pts[3] = {{cx - 1.5f, cy - 3.5f}, {cx + 2.5f, cy}, {cx - 1.5f, cy + 3.5f}};
+                    g.DrawLines(&chevPen, pts, 3);
                 }
             }
         }
-    }
 
-    // Compact All Apps & Folders list (no Pinned tiles)
-    SelectObject(mem, g_shell.hBoldFont);
-    SetTextColor(mem, RGB(0, 184, 230));
-    RECT appHdr{58, 44, w - 12, 62};
-    DrawTextW(mem, L"ALL APPS & FOLDERS", -1, &appHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        int totalRows = static_cast<int>(g_shell.startRows.size());
+        int trackTop = listTop, trackH = h - listTop - 10;
+        if (totalRows > maxVisible && trackH > 30) {
+            int maxScroll = totalRows - maxVisible;
+            int thumbH = std::clamp<int>((maxVisible * trackH) / totalRows, 28, std::min<int>(96, trackH / 2));
+            int span = std::max<int>(1, trackH - thumbH);
+            int thumbY = trackTop + (std::clamp<int>(g_shell.startScroll, 0, maxScroll) * span) / std::max<int>(1, maxScroll);
+            g_shell.startThumbTop = thumbY;
+            g_shell.startThumbH = thumbH;
 
-    const int rowH = 30;
-    const int listTop = 66;
-    const int maxVisible = (h - listTop - 8) / rowH;
-    SelectObject(mem, g_shell.hFont);
-    for (int i = 0; i < maxVisible; ++i) {
-        int idx = g_shell.startScroll + i;
-        if (idx < 0 || static_cast<size_t>(idx) >= g_shell.startFiltered.size()) break;
-        const auto& app = g_shell.shortcuts[g_shell.startFiltered[static_cast<size_t>(idx)]];
-        RECT rowRc{56, listTop + i * rowH, w - 10, listTop + (i + 1) * rowH - 2};
-        bool isSel = (idx == g_shell.startSelectedIdx);
-        bool isHov = (i == g_shell.startHoverApp);
-        if (isSel || isHov) {
-            HBRUSH hb = CreateSolidBrush(isSel ? RGB(38, 50, 68) : RGB(30, 38, 52));
-            FillRect(mem, &rowRc, hb);
-            DeleteObject(hb);
-            if (isSel) {
-                HBRUSH ac = CreateSolidBrush(RGB(0, 195, 245));
-                RECT bar{rowRc.left, rowRc.top + 4, rowRc.left + 3, rowRc.bottom - 4};
-                FillRect(mem, &bar, ac);
-                DeleteObject(ac);
-            }
+            float barW = (g_shell.startScrollHover || g_shell.startScrollDrag) ? 6.0f : 4.0f;
+            float barX = static_cast<float>(w - 8) - barW * 0.5f;
+            Gdiplus::Color sbCol = g_shell.startScrollDrag ? Gdiplus::Color(255, 0, 198, 248)
+                                 : (g_shell.startScrollHover ? Gdiplus::Color(255, 118, 136, 162) : Gdiplus::Color(255, 66, 78, 98));
+            Gdiplus::SolidBrush sbBr(sbCol);
+            Gdiplus::GraphicsPath sp;
+            AddRoundedRectPath(sp, barX, static_cast<float>(thumbY), barW, static_cast<float>(thumbH), barW * 0.5f);
+            g.FillPath(&sbBr, &sp);
+        } else {
+            g_shell.startThumbH = 0;
         }
-        if (app.hIcon) DrawIconEx(mem, rowRc.left + 8, rowRc.top + 6, app.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
-        SetTextColor(mem, app.isFolder ? RGB(242, 206, 110) : RGB(236, 242, 248));
-        RECT tr{rowRc.left + 30, rowRc.top, rowRc.right - 6, rowRc.bottom};
-        DrawTextW(mem, app.name.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     HPEN border = CreatePen(PS_SOLID, 1, RGB(52, 64, 82));
@@ -2717,9 +2924,6 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
     SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(border);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 LRESULT CALLBACK StartPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2729,7 +2933,7 @@ LRESULT CALLBACK StartPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_shell.startSearchEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
                 58, 10, 270, 26, hwnd, ToMenuId(ID_START_SEARCH), GetModuleHandleW(nullptr), nullptr);
             SendMessageW(g_shell.startSearchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_shell.hFont), TRUE);
-            SendMessageW(g_shell.startSearchEdit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Type to search apps & folders..."));
+            SendMessageW(g_shell.startSearchEdit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Type to search apps..."));
 
             g_shell.startRail = {
                 {1, L"EXP", L"ExplorerBai", {2, 12, 46, 52}},
@@ -2758,29 +2962,97 @@ LRESULT CALLBACK StartPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: { PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps); PaintStartMenu(hwnd, hdc); EndPaint(hwnd, &ps); return 0; }
         case WM_CTLCOLOREDIT: return HandleDarkCtlColor(msg, wp);
-        case WM_COMMAND:
-            if (LOWORD(wp) == ID_START_SEARCH && HIWORD(wp) == EN_CHANGE) { FilterStartApps(); return 0; }
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (id == ID_START_SEARCH && HIWORD(wp) == EN_CHANGE) { FilterStartApps(false); return 0; }
+            if (g_shell.startCtxShortcutIdx >= 0 && static_cast<size_t>(g_shell.startCtxShortcutIdx) < g_shell.shortcuts.size()) {
+                const auto& sc = g_shell.shortcuts[static_cast<size_t>(g_shell.startCtxShortcutIdx)];
+                if (id == IDM_START_ITEM_RUN_ADMIN) {
+                    std::wstring target = sc.path;
+                    CloseAllPopups();
+                    ShellExecuteW(g_shell.hwndBar, L"runas", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+                if (id == IDM_START_ITEM_PIN) {
+                    AddPinnedItemFromPath(sc.path);
+                    SavePinnedAppsToIni();
+                    RebuildTaskbarSlots(true);
+                    return 0;
+                }
+                if (id == IDM_START_ITEM_OPEN_DIR) {
+                    std::wstring target = sc.isFolder ? sc.path : fs::path(sc.path).parent_path().wstring();
+                    CloseAllPopups();
+                    OpenExplorerAtPath(target);
+                    return 0;
+                }
+            }
             break;
+        }
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            int maxScroll = std::max(0, static_cast<int>(g_shell.startFiltered.size()) - 10);
-            g_shell.startScroll = std::clamp(g_shell.startScroll - (delta > 0 ? 3 : -3), 0, maxScroll);
+            int maxScroll = std::max<int>(0, static_cast<int>(g_shell.startRows.size()) - 13);
+            g_shell.startScroll = std::clamp<int>(g_shell.startScroll - (delta > 0 ? 3 : -3), 0, maxScroll);
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            if (pt.x >= rc.right - 14 && pt.y >= 46 && g_shell.startThumbH > 0) {
+                int maxScroll = std::max<int>(1, static_cast<int>(g_shell.startRows.size()) - 13);
+                int trackH = rc.bottom - 56;
+                int span = std::max<int>(1, trackH - g_shell.startThumbH);
+                if (pt.y >= g_shell.startThumbTop && pt.y <= g_shell.startThumbTop + g_shell.startThumbH) {
+                    g_shell.startScrollDrag = true;
+                    g_shell.startScrollDragOff = pt.y - g_shell.startThumbTop;
+                    SetCapture(hwnd);
+                } else {
+                    int targetY = std::clamp<int>(pt.y - 46 - g_shell.startThumbH / 2, 0, span);
+                    g_shell.startScroll = (targetY * maxScroll) / span;
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             return 0;
         }
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            if (g_shell.startScrollDrag && g_shell.startThumbH > 0) {
+                int maxScroll = std::max<int>(1, static_cast<int>(g_shell.startRows.size()) - 13);
+                int trackH = rc.bottom - 56;
+                int span = std::max<int>(1, trackH - g_shell.startThumbH);
+                int y = std::clamp<int>(pt.y - g_shell.startScrollDragOff - 46, 0, span);
+                g_shell.startScroll = (y * maxScroll) / span;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             int hr = -1, ha = -1;
+            bool sbHov = (pt.x >= rc.right - 14 && pt.y >= 46 && g_shell.startThumbH > 0);
             for (size_t i = 0; i < g_shell.startRail.size(); ++i) if (PtInRect(&g_shell.startRail[i].rc, pt)) { hr = static_cast<int>(i); break; }
-            if (pt.x >= 56 && pt.x <= 330 && pt.y >= 66) ha = (pt.y - 66) / 30;
-            if (hr != g_shell.startHoverRail || ha != g_shell.startHoverApp) {
-                g_shell.startHoverRail = hr; g_shell.startHoverApp = ha;
+            if (pt.x >= 56 && pt.x < rc.right - 14 && pt.y >= 46) ha = (pt.y - 46) / 30;
+            if (hr != g_shell.startHoverRail || ha != g_shell.startHoverApp || sbHov != g_shell.startScrollHover) {
+                g_shell.startHoverRail = hr; g_shell.startHoverApp = ha; g_shell.startScrollHover = sbHov;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tme);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (!g_shell.startScrollDrag && (g_shell.startHoverRail != -1 || g_shell.startHoverApp != -1 || g_shell.startScrollHover)) {
+                g_shell.startHoverRail = -1; g_shell.startHoverApp = -1; g_shell.startScrollHover = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
-        }
         case WM_LBUTTONUP: {
+            if (g_shell.startScrollDrag) {
+                g_shell.startScrollDrag = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            RECT rc{}; GetClientRect(hwnd, &rc);
             for (const auto& rb : g_shell.startRail) {
                 if (PtInRect(&rb.rc, pt)) {
                     CloseAllPopups();
@@ -2797,21 +3069,48 @@ LRESULT CALLBACK StartPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
-            if (pt.x >= 56 && pt.x <= 330 && pt.y >= 66) {
-                int idx = g_shell.startScroll + (pt.y - 66) / 30;
-                if (idx >= 0 && static_cast<size_t>(idx) < g_shell.startFiltered.size()) {
-                    const auto& app = g_shell.shortcuts[g_shell.startFiltered[static_cast<size_t>(idx)]];
-                    std::wstring target = app.path;
-                    bool isDir = app.isFolder;
-                    CloseAllPopups();
-                    if (isDir) OpenExplorerAtPath(target);
-                    else LaunchPath(target);
-                    return 0;
+            if (pt.x >= 56 && pt.x < rc.right - 14 && pt.y >= 46) {
+                int idx = g_shell.startScroll + (pt.y - 46) / 30;
+                ActivateStartRow(idx);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            if (pt.x >= 56 && pt.x < rc.right - 14 && pt.y >= 46) {
+                int idx = g_shell.startScroll + (pt.y - 46) / 30;
+                if (idx >= 0 && static_cast<size_t>(idx) < g_shell.startRows.size()) {
+                    const auto& row = g_shell.startRows[static_cast<size_t>(idx)];
+                    if (row.kind != StartRowKind::Header && row.shortcutIdx >= 0) {
+                        g_shell.startCtxShortcutIdx = row.shortcutIdx;
+                        POINT scr{}; GetCursorPos(&scr);
+                        HMENU m = CreatePopupMenu();
+                        if (row.kind == StartRowKind::App) {
+                            AppendMenuW(m, MF_STRING, IDM_START_ITEM_RUN_ADMIN, L"Run as Administrator");
+                            AppendMenuW(m, MF_STRING, IDM_START_ITEM_PIN, L"Pin to Taskbar");
+                        }
+                        AppendMenuW(m, MF_STRING, IDM_START_ITEM_OPEN_DIR, L"Open Folder in ExplorerBai");
+                        UINT chosen = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, scr.x, scr.y, 0, hwnd, nullptr);
+                        DestroyMenu(m);
+                        if (chosen) SendMessageW(hwnd, WM_COMMAND, static_cast<WPARAM>(chosen), 0);
+                        return 0;
+                    }
                 }
             }
             return 0;
         }
-        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) ShowWindow(hwnd, SW_HIDE); return 0;
+        case WM_CAPTURECHANGED:
+            if (g_shell.startScrollDrag) { g_shell.startScrollDrag = false; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) {
+                g_shell.lastPopupHiddenHwnd = hwnd;
+                g_shell.lastPopupHiddenTick = GetTickCount64();
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -2861,7 +3160,7 @@ LRESULT CALLBACK SearchPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         }
-        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) ShowWindow(hwnd, SW_HIDE); return 0;
+        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) { g_shell.lastPopupHiddenHwnd = hwnd; g_shell.lastPopupHiddenTick = GetTickCount64(); ShowWindow(hwnd, SW_HIDE); } return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -2902,7 +3201,7 @@ LRESULT CALLBACK ClipPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         }
-        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) ShowWindow(hwnd, SW_HIDE); return 0;
+        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) { g_shell.lastPopupHiddenHwnd = hwnd; g_shell.lastPopupHiddenTick = GetTickCount64(); ShowWindow(hwnd, SW_HIDE); } return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -2929,7 +3228,7 @@ LRESULT CALLBACK VolPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetMasterVolume(-1, &muted); UpdateTrayStrings(); RebuildTaskbarSlots(true); return 0;
             }
             break;
-        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) ShowWindow(hwnd, SW_HIDE); return 0;
+        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) { g_shell.lastPopupHiddenHwnd = hwnd; g_shell.lastPopupHiddenTick = GetTickCount64(); ShowWindow(hwnd, SW_HIDE); } return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -3099,7 +3398,7 @@ LRESULT CALLBACK CalPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (PtInRect(&navRcs[2], pt)) { if (++g_shell.calMonth > 12) { g_shell.calMonth = 1; ++g_shell.calYear; } InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         }
-        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) ShowWindow(hwnd, SW_HIDE); return 0;
+        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) { g_shell.lastPopupHiddenHwnd = hwnd; g_shell.lastPopupHiddenTick = GetTickCount64(); ShowWindow(hwnd, SW_HIDE); } return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -3112,7 +3411,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick = false) {
         case BarSlotKind::Start:
             if (!g_shell.shortcutsLoaded && !g_shell.shortcutsLoading) StartAsyncShortcutPreload();
             SetWindowTextW(g_shell.startSearchEdit, L"");
-            FilterStartApps();
+            FilterStartApps(false);
             TogglePopup(g_shell.hwndStartPopup, 0, barRc.top - 462, 340, 460);
             SetFocus(g_shell.startSearchEdit);
             break;
@@ -3500,7 +3799,14 @@ void HandleAltTabCommit(bool cancel) {
     if (target) ActivateWindowCleanly(target);
 }
 
-void HandleVolumeKeyAction(WPARAM vk) {
+void HandleVolumeKeyAction(WPARAM vk, int sourceId = 0) {
+    ULONGLONG now = GetTickCount64();
+    if (sourceId != 0 && g_shell.lastVolSource != 0 && sourceId != g_shell.lastVolSource && (now - g_shell.lastVolTick) < 90) {
+        return;
+    }
+    g_shell.lastVolTick = now;
+    g_shell.lastVolSource = sourceId;
+
     GetMasterVolume(g_shell.volPercent, g_shell.volMuted);
     if (vk == VK_VOLUME_MUTE) {
         bool nextMute = !g_shell.volMuted;
@@ -3519,7 +3825,36 @@ void HandleVolumeKeyAction(WPARAM vk) {
     ShowBriefToast(g_shell.volMuted ? L"Volume: Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%"));
 }
 
+void HandleRawConsumerInput(HRAWINPUT hRaw) {
+    bool ownsShell = (g_shell.hwndTrayHost != nullptr) || (FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr);
+    if (!ownsShell) return;
+    UINT size = 0;
+    if (GetRawInputData(hRaw, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0 || size > 512) return;
+    std::vector<BYTE> buf(size);
+    if (GetRawInputData(hRaw, RID_INPUT, buf.data(), &size, sizeof(RAWINPUTHEADER)) != size) return;
+    const auto* ri = reinterpret_cast<const RAWINPUT*>(buf.data());
+    if (ri->header.dwType != RIM_TYPEHID || ri->data.hid.dwSizeHid < 2 || ri->data.hid.dwCount == 0) return;
+
+    const BYTE* raw = ri->data.hid.bRawData;
+    DWORD len = ri->data.hid.dwSizeHid;
+    for (DWORD offset = 0; offset + 1 < len && offset < 4; ++offset) {
+        uint16_t usage = static_cast<uint16_t>(raw[offset]) | (static_cast<uint16_t>(raw[offset + 1]) << 8);
+        if (usage == 0x00E2) { HandleVolumeKeyAction(VK_VOLUME_MUTE, 3); return; }
+        if (usage == 0x00E9) { HandleVolumeKeyAction(VK_VOLUME_UP, 3); return; }
+        if (usage == 0x00EA) { HandleVolumeKeyAction(VK_VOLUME_DOWN, 3); return; }
+    }
+}
+
 LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_shell.msgShellHook != 0 && msg == g_shell.msgShellHook) {
+        if (wp == HSHELL_APPCOMMAND) {
+            UINT cmd = GET_APPCOMMAND_LPARAM(lp);
+            if (cmd == APPCOMMAND_VOLUME_MUTE) { HandleVolumeKeyAction(VK_VOLUME_MUTE, 2); return TRUE; }
+            if (cmd == APPCOMMAND_VOLUME_DOWN) { HandleVolumeKeyAction(VK_VOLUME_DOWN, 2); return TRUE; }
+            if (cmd == APPCOMMAND_VOLUME_UP) { HandleVolumeKeyAction(VK_VOLUME_UP, 2); return TRUE; }
+        }
+        return 0;
+    }
     switch (msg) {
         case WM_CREATE: {
             g_shell.hwndBar = hwnd;
@@ -3559,6 +3894,14 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g_shell.hKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
 
+            g_shell.msgShellHook = RegisterWindowMessageW(L"SHELLHOOK");
+            RAWINPUTDEVICE rid{};
+            rid.usUsagePage = 0x0C;
+            rid.usUsage = 0x01;
+            rid.dwFlags = RIDEV_INPUTSINK;
+            rid.hwndTarget = hwnd;
+            RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
             RegisterTaskbarAppBar();
             SetTimer(hwnd, TIMER_REFRESH_ID, 400, nullptr);
             UpdateTrayStrings();
@@ -3580,7 +3923,10 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CaptureFullScreenScreenshot();
             return 0;
         case WM_SHELLBAI_VOLUME_KEY:
-            HandleVolumeKeyAction(wp);
+            HandleVolumeKeyAction(wp, static_cast<int>(lp));
+            return 0;
+        case WM_INPUT:
+            HandleRawConsumerInput(reinterpret_cast<HRAWINPUT>(lp));
             return 0;
         case WM_SHELLBAI_ALTTAB_STEP:
             HandleAltTabStep(wp != 0);
@@ -3593,9 +3939,9 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APPCOMMAND: {
             UINT cmd = GET_APPCOMMAND_LPARAM(lp);
-            if (cmd == APPCOMMAND_VOLUME_MUTE) { HandleVolumeKeyAction(VK_VOLUME_MUTE); return TRUE; }
-            if (cmd == APPCOMMAND_VOLUME_DOWN) { HandleVolumeKeyAction(VK_VOLUME_DOWN); return TRUE; }
-            if (cmd == APPCOMMAND_VOLUME_UP) { HandleVolumeKeyAction(VK_VOLUME_UP); return TRUE; }
+            if (cmd == APPCOMMAND_VOLUME_MUTE) { HandleVolumeKeyAction(VK_VOLUME_MUTE, 2); return TRUE; }
+            if (cmd == APPCOMMAND_VOLUME_DOWN) { HandleVolumeKeyAction(VK_VOLUME_DOWN, 2); return TRUE; }
+            if (cmd == APPCOMMAND_VOLUME_UP) { HandleVolumeKeyAction(VK_VOLUME_UP, 2); return TRUE; }
             break;
         }
         case WM_SHELLBAI_SHORTCUTS_READY: {
@@ -3604,11 +3950,9 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_shell.shortcutsLoaded = true;
             if (list) {
                 ClearShortcuts();
-            g_shell.shortcutsLoaded = false;
-            g_shell.shortcutsLoading = false;
                 g_shell.shortcuts.swap(*list);
                 delete list;
-                if (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup)) FilterStartApps();
+                if (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup)) FilterStartApps(false);
                 if (g_shell.hwndSearchPopup && IsWindowVisible(g_shell.hwndSearchPopup)) FilterQuickSearch();
             }
             return 0;
@@ -3635,14 +3979,17 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_shell.barDragging = false;
             g_shell.barDragSlotIdx = -1;
             for (size_t i = 0; i < g_shell.slots.size(); ++i) {
-                if (PtInRect(&g_shell.slots[i].rc, pt) && g_shell.slots[i].kind == BarSlotKind::AppIcon) {
+                if (!PtInRect(&g_shell.slots[i].rc, pt)) continue;
+                if (g_shell.slots[i].kind == BarSlotKind::AppIcon) {
                     g_shell.barMouseDown = true;
                     g_shell.barDragSlotIdx = static_cast<int>(i);
                     g_shell.barDragStartX = pt.x;
                     g_shell.barDragCurX = pt.x;
                     SetCapture(hwnd);
-                    break;
+                } else {
+                    TriggerSlotAction(g_shell.slots[i], false);
                 }
+                break;
             }
             return 0;
         }
@@ -3734,7 +4081,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wasDragging) return 0;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            for (const auto& s : g_shell.slots) if (PtInRect(&s.rc, pt)) { TriggerSlotAction(s, false); break; }
+            for (const auto& s : g_shell.slots) if (s.kind == BarSlotKind::AppIcon && PtInRect(&s.rc, pt)) { TriggerSlotAction(s, false); break; }
             return 0;
         }
 
@@ -3951,6 +4298,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, TIMER_CLIP_DEFER_ID);
             KillTimer(hwnd, TIMER_TOAST_HIDE_ID);
             FreeTaskbarBackBuffer();
+            FreeStartMenuBackBuffer();
             if (g_shell.hKbHook) { UnhookWindowsHookEx(g_shell.hKbHook); g_shell.hKbHook = nullptr; }
             if (g_shell.clipListenerActive) { RemoveClipboardFormatListener(hwnd); g_shell.clipListenerActive = false; }
             UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
@@ -4091,30 +4439,43 @@ bool HandleShellAccelerator(const MSG& msg) {
             return true;
         }
     }
-    if (msg.message == WM_KEYDOWN && g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup) && !g_shell.startFiltered.empty()) {
-        int total = static_cast<int>(g_shell.startFiltered.size());
-        const int maxVisible = 12;
+    if (msg.message == WM_KEYDOWN && g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup) && !g_shell.startRows.empty()) {
+        int total = static_cast<int>(g_shell.startRows.size());
+        const int maxVisible = 13;
+        auto stepSelectable = [&](int from, int dir) -> int {
+            int cur = from + dir;
+            while (cur >= 0 && cur < total && g_shell.startRows[static_cast<size_t>(cur)].kind == StartRowKind::Header) cur += dir;
+            return (cur >= 0 && cur < total) ? cur : from;
+        };
         if (msg.wParam == VK_DOWN || msg.wParam == VK_UP || msg.wParam == VK_NEXT || msg.wParam == VK_PRIOR) {
-            if (msg.wParam == VK_DOWN) g_shell.startSelectedIdx = std::min(total - 1, g_shell.startSelectedIdx + 1);
-            else if (msg.wParam == VK_UP) g_shell.startSelectedIdx = std::max(0, g_shell.startSelectedIdx - 1);
-            else if (msg.wParam == VK_NEXT) g_shell.startSelectedIdx = std::min(total - 1, g_shell.startSelectedIdx + maxVisible);
-            else if (msg.wParam == VK_PRIOR) g_shell.startSelectedIdx = std::max(0, g_shell.startSelectedIdx - maxVisible);
-
+            if (msg.wParam == VK_DOWN) g_shell.startSelectedIdx = stepSelectable(g_shell.startSelectedIdx, 1);
+            else if (msg.wParam == VK_UP) g_shell.startSelectedIdx = stepSelectable(g_shell.startSelectedIdx, -1);
+            else if (msg.wParam == VK_NEXT) {
+                int t = std::min<int>(total - 1, std::max<int>(0, g_shell.startSelectedIdx) + maxVisible);
+                g_shell.startSelectedIdx = (g_shell.startRows[static_cast<size_t>(t)].kind == StartRowKind::Header) ? stepSelectable(t, 1) : t;
+            } else if (msg.wParam == VK_PRIOR) {
+                int t = std::max<int>(0, g_shell.startSelectedIdx - maxVisible);
+                g_shell.startSelectedIdx = (g_shell.startRows[static_cast<size_t>(t)].kind == StartRowKind::Header) ? stepSelectable(t, 1) : t;
+            }
             if (g_shell.startSelectedIdx < g_shell.startScroll) g_shell.startScroll = g_shell.startSelectedIdx;
             if (g_shell.startSelectedIdx >= g_shell.startScroll + maxVisible) g_shell.startScroll = g_shell.startSelectedIdx - maxVisible + 1;
             InvalidateRect(g_shell.hwndStartPopup, nullptr, FALSE);
             return true;
         }
+        if (msg.wParam == VK_RIGHT || msg.wParam == VK_LEFT) {
+            if (g_shell.startSelectedIdx >= 0 && static_cast<size_t>(g_shell.startSelectedIdx) < g_shell.startRows.size()) {
+                const auto& row = g_shell.startRows[static_cast<size_t>(g_shell.startSelectedIdx)];
+                if (row.kind == StartRowKind::Folder && ((msg.wParam == VK_RIGHT && !row.expanded) || (msg.wParam == VK_LEFT && row.expanded))) {
+                    ActivateStartRow(g_shell.startSelectedIdx);
+                    return true;
+                }
+            }
+        }
     }
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-        if (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup) && !g_shell.startFiltered.empty()) {
-            int sel = std::clamp(g_shell.startSelectedIdx, 0, static_cast<int>(g_shell.startFiltered.size()) - 1);
-            const auto& app = g_shell.shortcuts[g_shell.startFiltered[static_cast<size_t>(sel)]];
-            std::wstring target = app.path;
-            bool isDir = app.isFolder;
-            CloseAllPopups();
-            if (isDir) OpenExplorerAtPath(target);
-            else LaunchPath(target);
+        if (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup) && !g_shell.startRows.empty()) {
+            int sel = std::clamp<int>(g_shell.startSelectedIdx, 0, static_cast<int>(g_shell.startRows.size()) - 1);
+            ActivateStartRow(sel);
             return true;
         }
         if (g_shell.hwndSearchPopup && IsWindowVisible(g_shell.hwndSearchPopup)) {
