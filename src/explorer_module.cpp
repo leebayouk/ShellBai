@@ -104,8 +104,12 @@ struct ExplorerState {
     HWND hwndMain = nullptr;
     HWND hwndAddress = nullptr;
     HWND hwndSearch = nullptr;
+    HWND hwndTreeHost = nullptr;
     HWND hwndTree = nullptr;
+    HWND hwndTreeScroll = nullptr;
+    HWND hwndListHost = nullptr;
     HWND hwndList = nullptr;
+    HWND hwndListScroll = nullptr;
 
     HFONT hFont = nullptr;
     HFONT hSmallFont = nullptr;
@@ -151,6 +155,8 @@ struct ExplorerState {
 
     WNDPROC origAddressProc = nullptr;
     WNDPROC origSearchProc = nullptr;
+    WNDPROC origListProc = nullptr;
+    WNDPROC origTreeProc = nullptr;
 };
 
 ExplorerState g_exp;
@@ -189,6 +195,7 @@ std::wstring TabLabelForPath(const std::wstring& path) {
 }
 
 void LayoutControls(int width, int height);
+void SyncThinScrollbars();
 
 void SyncCurrentTabState() {
     if (g_exp.activeTab >= 0 && static_cast<size_t>(g_exp.activeTab) < g_exp.tabs.size()) {
@@ -374,6 +381,7 @@ void ApplyFilterAndSort() {
 
     ListView_SetItemCountEx(g_exp.hwndList, static_cast<int>(g_exp.visibleIndices.size()), LVSICF_NOSCROLL);
     InvalidateRect(g_exp.hwndList, nullptr, FALSE);
+    SyncThinScrollbars();
     UpdateStatusBar();
 }
 
@@ -813,13 +821,21 @@ void RenameSelectedItem() {
     LoadDirectory(g_exp.currentPath, false);
 }
 
-void DeleteSelectedItems() {
+void SelectAllItems() {
+    if (!g_exp.hwndList || g_exp.visibleIndices.empty()) return;
+    ListView_SetItemState(g_exp.hwndList, -1, LVIS_SELECTED, LVIS_SELECTED);
+    SetFocus(g_exp.hwndList);
+    UpdateStatusBar();
+}
+
+void DeleteSelectedItems(bool permanent = false) {
     auto paths = GetSelectedPaths();
     if (paths.empty()) return;
     std::wstring doubleNull;
     for (const auto& p : paths) { doubleNull += p; doubleNull.push_back(L'\0'); }
     doubleNull.push_back(L'\0');
-    SHFILEOPSTRUCTW op{}; op.hwnd = g_exp.hwndMain; op.wFunc = FO_DELETE; op.pFrom = doubleNull.c_str(); op.fFlags = FOF_ALLOWUNDO;
+    SHFILEOPSTRUCTW op{}; op.hwnd = g_exp.hwndMain; op.wFunc = FO_DELETE; op.pFrom = doubleNull.c_str();
+    op.fFlags = permanent ? 0 : FOF_ALLOWUNDO;
     if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) LoadDirectory(g_exp.currentPath, false);
 }
 
@@ -906,6 +922,7 @@ void PopulateTreeSubfolders(HTREEITEM hItem, const std::wstring& folderPath) {
     }
     SendMessageW(g_exp.hwndTree, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_exp.hwndTree, nullptr, FALSE);
+    SyncThinScrollbars();
 }
 
 void PopulateNavigationTree() {
@@ -932,6 +949,196 @@ void PopulateNavigationTree() {
         InsertTreeNode(thisPc, label, drvStr, true);
     }
     TreeView_Expand(g_exp.hwndTree, thisPc, TVE_EXPAND);
+}
+
+struct ThinScrollData {
+    HWND target = nullptr;
+    bool isList = false;
+    bool hovered = false;
+    bool dragging = false;
+    int dragOffsetY = 0;
+    int thumbTop = 0;
+    int thumbH = 0;
+};
+
+ThinScrollData g_listScrollData;
+ThinScrollData g_treeScrollData;
+
+void SyncThinScrollbars() {
+    int sbW = GetSystemMetrics(SM_CXVSCROLL);
+    if (g_exp.hwndListHost && g_exp.hwndList) {
+        RECT hr{}; GetClientRect(g_exp.hwndListHost, &hr);
+        bool hasV = (GetWindowLongPtrW(g_exp.hwndList, GWL_STYLE) & WS_VSCROLL) != 0;
+        MoveWindow(g_exp.hwndList, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom, TRUE);
+        if (g_exp.hwndListScroll) InvalidateRect(g_exp.hwndListScroll, nullptr, FALSE);
+    }
+    if (g_exp.hwndTreeHost && g_exp.hwndTree) {
+        RECT hr{}; GetClientRect(g_exp.hwndTreeHost, &hr);
+        bool hasV = (GetWindowLongPtrW(g_exp.hwndTree, GWL_STYLE) & WS_VSCROLL) != 0;
+        MoveWindow(g_exp.hwndTree, 0, 0, hr.right + (hasV ? sbW : 0), hr.bottom, TRUE);
+        if (g_exp.hwndTreeScroll) InvalidateRect(g_exp.hwndTreeScroll, nullptr, FALSE);
+    }
+}
+
+void ScrollTargetToPos(ThinScrollData* d, int newPos) {
+    if (!d || !d->target) return;
+    SCROLLINFO si{sizeof(si), SIF_ALL};
+    if (!GetScrollInfo(d->target, SB_VERT, &si)) return;
+    int maxPos = std::max<int>(si.nMin, si.nMax - static_cast<int>(si.nPage) + 1);
+    newPos = std::clamp<int>(newPos, si.nMin, maxPos);
+
+    if (d->isList) {
+        int curTop = ListView_GetTopIndex(d->target);
+        if (newPos != curTop) {
+            RECT itemRc{};
+            int rowH = 20;
+            if (ListView_GetItemRect(d->target, curTop, &itemRc, LVIR_BOUNDS) && (itemRc.bottom - itemRc.top) > 0) {
+                rowH = itemRc.bottom - itemRc.top;
+            }
+            ListView_Scroll(d->target, 0, (newPos - curTop) * rowH);
+        }
+    } else {
+        SendMessageW(d->target, WM_VSCROLL, MAKEWPARAM(SB_THUMBPOSITION, static_cast<WORD>(std::min<int>(newPos, 65535))), 0);
+    }
+}
+
+LRESULT CALLBACK ThinScrollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* d = reinterpret_cast<ThinScrollData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+            return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            int w = rc.right, h = rc.bottom;
+            HBRUSH bg = CreateSolidBrush((d && !d->isList) ? COL_SURFACE : COL_BG);
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg);
+
+            if (d && d->target && h > 8) {
+                SCROLLINFO si{sizeof(si), SIF_ALL};
+                if (GetScrollInfo(d->target, SB_VERT, &si) && si.nMax > si.nMin && static_cast<int>(si.nPage) <= (si.nMax - si.nMin)) {
+                    int range = (si.nMax - si.nMin) + 1;
+                    int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
+                    int thumbH = std::clamp<int>((static_cast<int>(si.nPage) * (h - 4)) / std::max<int>(1, range), 26, std::max<int>(26, h - 4));
+                    int trackSpan = std::max<int>(1, (h - 4) - thumbH);
+                    int pos = std::clamp<int>(si.nPos - si.nMin, 0, maxTop);
+                    int thumbY = 2 + (pos * trackSpan) / maxTop;
+                    d->thumbTop = thumbY;
+                    d->thumbH = thumbH;
+
+                    int barW = (d->hovered || d->dragging) ? 6 : 4;
+                    int barX = (w - barW) / 2;
+                    Gdiplus::Graphics g(hdc);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::Color col = d->dragging ? Gdiplus::Color(255, 0, 198, 248)
+                                       : (d->hovered ? Gdiplus::Color(255, 118, 136, 162) : Gdiplus::Color(255, 68, 80, 100));
+                    Gdiplus::SolidBrush br(col);
+                    float r = barW * 0.5f;
+                    Gdiplus::GraphicsPath gp;
+                    gp.AddArc(static_cast<float>(barX), static_cast<float>(thumbY), r * 2.0f, r * 2.0f, 180.0f, 90.0f);
+                    gp.AddArc(static_cast<float>(barX + barW) - r * 2.0f, static_cast<float>(thumbY), r * 2.0f, r * 2.0f, 270.0f, 90.0f);
+                    gp.AddArc(static_cast<float>(barX + barW) - r * 2.0f, static_cast<float>(thumbY + thumbH) - r * 2.0f, r * 2.0f, r * 2.0f, 0.0f, 90.0f);
+                    gp.AddArc(static_cast<float>(barX), static_cast<float>(thumbY + thumbH) - r * 2.0f, r * 2.0f, r * 2.0f, 90.0f, 90.0f);
+                    gp.CloseFigure();
+                    g.FillPath(&br, &gp);
+                } else {
+                    d->thumbH = 0;
+                }
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (d) {
+                if (d->dragging && d->target && d->thumbH > 0) {
+                    RECT rc{}; GetClientRect(hwnd, &rc);
+                    SCROLLINFO si{sizeof(si), SIF_ALL};
+                    if (GetScrollInfo(d->target, SB_VERT, &si)) {
+                        int range = (si.nMax - si.nMin) + 1;
+                        int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
+                        int trackSpan = std::max<int>(1, (rc.bottom - 4) - d->thumbH);
+                        int y = GET_Y_LPARAM(lp) - d->dragOffsetY - 2;
+                        int newPos = si.nMin + (std::clamp<int>(y, 0, trackSpan) * maxTop) / trackSpan;
+                        ScrollTargetToPos(d, newPos);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                if (!d->hovered) { d->hovered = true; InvalidateRect(hwnd, nullptr, FALSE); }
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tme);
+            }
+            return 0;
+        case WM_MOUSELEAVE:
+            if (d && d->hovered && !d->dragging) { d->hovered = false; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (d && d->target && d->thumbH > 0) {
+                int y = GET_Y_LPARAM(lp);
+                if (y >= d->thumbTop && y <= d->thumbTop + d->thumbH) {
+                    d->dragging = true;
+                    d->dragOffsetY = y - d->thumbTop;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    RECT rc{}; GetClientRect(hwnd, &rc);
+                    SCROLLINFO si{sizeof(si), SIF_ALL};
+                    if (GetScrollInfo(d->target, SB_VERT, &si)) {
+                        int range = (si.nMax - si.nMin) + 1;
+                        int maxTop = std::max<int>(1, range - static_cast<int>(si.nPage));
+                        int trackSpan = std::max<int>(1, (rc.bottom - 4) - d->thumbH);
+                        int targetY = std::clamp<int>(y - d->thumbH / 2 - 2, 0, trackSpan);
+                        ScrollTargetToPos(d, si.nMin + (targetY * maxTop) / trackSpan);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (d && d->dragging) {
+                d->dragging = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (d && d->dragging) { d->dragging = false; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (d && d->target) {
+                SendMessageW(d->target, WM_MOUSEWHEEL, wp, lp);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ClipHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NOTIFY || msg == WM_COMMAND) {
+        if (g_exp.hwndMain) return SendMessageW(g_exp.hwndMain, msg, wp, lp);
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ListScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    LRESULT res = CallWindowProcW(g_exp.origListProc, hwnd, msg, wp, lp);
+    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE || msg == LVM_SCROLL || msg == LVM_SETITEMCOUNT) {
+        if (g_exp.hwndListScroll) InvalidateRect(g_exp.hwndListScroll, nullptr, FALSE);
+    }
+    return res;
+}
+
+LRESULT CALLBACK TreeScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    LRESULT res = CallWindowProcW(g_exp.origTreeProc, hwnd, msg, wp, lp);
+    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE) {
+        if (g_exp.hwndTreeScroll) InvalidateRect(g_exp.hwndTreeScroll, nullptr, FALSE);
+    }
+    return res;
 }
 
 void LayoutControls(int width, int height) {
@@ -989,9 +1196,17 @@ void LayoutControls(int width, int height) {
     int splitX = std::clamp<int>(g_exp.splitterX, 140, std::max<int>(140, width - paneW - 220));
     g_exp.splitterX = splitX;
 
-    int listW = std::max<int>(80, width - splitX - paneW - (showPane ? 14 : 9));
-    MoveWindow(g_exp.hwndTree, 4, EXP_CONTENT_Y, splitX - 4, contentH, TRUE);
-    MoveWindow(g_exp.hwndList, splitX + 5, EXP_CONTENT_Y, listW, contentH, TRUE);
+    int treeTotalW = std::max<int>(40, splitX - 4);
+    int listTotalW = std::max<int>(80, width - splitX - paneW - (showPane ? 14 : 9));
+    const int thinW = 8;
+
+    MoveWindow(g_exp.hwndTreeHost, 4, EXP_CONTENT_Y, std::max<int>(20, treeTotalW - thinW), contentH, TRUE);
+    MoveWindow(g_exp.hwndTreeScroll, 4 + std::max<int>(20, treeTotalW - thinW), EXP_CONTENT_Y, thinW, contentH, TRUE);
+
+    MoveWindow(g_exp.hwndListHost, splitX + 5, EXP_CONTENT_Y, std::max<int>(40, listTotalW - thinW), contentH, TRUE);
+    MoveWindow(g_exp.hwndListScroll, splitX + 5 + std::max<int>(40, listTotalW - thinW), EXP_CONTENT_Y, thinW, contentH, TRUE);
+
+    SyncThinScrollbars();
     UpdateNavStates();
 }
 
@@ -1177,6 +1392,10 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
 }
 
 LRESULT CALLBACK AddressEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        return 0;
+    }
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         int len = GetWindowTextLengthW(hwnd);
         std::wstring text(static_cast<size_t>(len), L'\0');
@@ -1184,10 +1403,15 @@ LRESULT CALLBACK AddressEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetFocus(g_exp.hwndList);
         return 0;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { SetWindowTextW(hwnd, g_exp.currentPath.c_str()); SetFocus(g_exp.hwndList); return 0; }
     return CallWindowProcW(g_exp.origAddressProc, hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        return 0;
+    }
     if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { SetWindowTextW(hwnd, L""); SetFocus(g_exp.hwndList); return 0; }
     return CallWindowProcW(g_exp.origSearchProc, hwnd, msg, wp, lp);
 }
@@ -1581,14 +1805,32 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_exp.origAddressProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndAddress, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(AddressEditProc)));
             g_exp.origSearchProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndSearch, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SearchEditProc)));
 
-            g_exp.hwndTree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, hwnd, ToMenuId(ID_TREE_NAV), hInst, nullptr);
+            static bool regScrollAux = false;
+            if (!regScrollAux) {
+                WNDCLASSEXW wh{}; wh.cbSize = sizeof(wh); wh.lpfnWndProc = ClipHostWndProc; wh.hInstance = hInst;
+                wh.hCursor = LoadCursorW(nullptr, IDC_ARROW); wh.lpszClassName = L"ExplorerBaiClipHost";
+                RegisterClassExW(&wh);
+
+                WNDCLASSEXW ws{}; ws.cbSize = sizeof(ws); ws.lpfnWndProc = ThinScrollWndProc; ws.hInstance = hInst;
+                ws.hCursor = LoadCursorW(nullptr, IDC_ARROW); ws.lpszClassName = L"ExplorerBaiThinScroll";
+                RegisterClassExW(&ws);
+                regScrollAux = true;
+            }
+
+            g_exp.hwndTreeHost = CreateWindowExW(0, L"ExplorerBaiClipHost", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, hwnd, nullptr, hInst, nullptr);
+            g_exp.hwndTree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, g_exp.hwndTreeHost, ToMenuId(ID_TREE_NAV), hInst, nullptr);
             SetWindowTheme(g_exp.hwndTree, L"DarkMode_Explorer", nullptr);
             ApplyDarkModeToWindow(g_exp.hwndTree);
             TreeView_SetBkColor(g_exp.hwndTree, COL_SURFACE);
             TreeView_SetTextColor(g_exp.hwndTree, COL_TEXT);
             TreeView_SetImageList(g_exp.hwndTree, g_exp.hSysImageList, TVSIL_NORMAL);
+            g_exp.origTreeProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndTree, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TreeScrollSyncProc)));
 
-            g_exp.hwndList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, hwnd, ToMenuId(ID_LIST_FILES), hInst, nullptr);
+            g_treeScrollData = ThinScrollData{g_exp.hwndTree, false, false, false, 0, 0, 0};
+            g_exp.hwndTreeScroll = CreateWindowExW(0, L"ExplorerBaiThinScroll", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, hInst, &g_treeScrollData);
+
+            g_exp.hwndListHost = CreateWindowExW(0, L"ExplorerBaiClipHost", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, hwnd, nullptr, hInst, nullptr);
+            g_exp.hwndList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, g_exp.hwndListHost, ToMenuId(ID_LIST_FILES), hInst, nullptr);
             SetWindowTheme(g_exp.hwndList, L"DarkMode_ItemsView", nullptr);
             ApplyDarkModeToWindow(g_exp.hwndList);
             ListView_SetBkColor(g_exp.hwndList, COL_BG);
@@ -1596,6 +1838,10 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ListView_SetTextBkColor(g_exp.hwndList, COL_BG);
             ListView_SetExtendedListViewStyle(g_exp.hwndList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP);
             ListView_SetImageList(g_exp.hwndList, g_exp.hSysImageList, LVSIL_SMALL);
+            g_exp.origListProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndList, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ListScrollSyncProc)));
+
+            g_listScrollData = ThinScrollData{g_exp.hwndList, true, false, false, 0, 0, 0};
+            g_exp.hwndListScroll = CreateWindowExW(0, L"ExplorerBaiThinScroll", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd, nullptr, hInst, &g_listScrollData);
 
             if (HWND hHeader = ListView_GetHeader(g_exp.hwndList)) {
                 SetWindowTheme(hHeader, L"DarkMode_ItemsView", nullptr);
@@ -1799,11 +2045,7 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case NM_RCLICK: { POINT pt{}; GetCursorPos(&pt); ShowContextMenu(pt); return 0; }
                     case LVN_KEYDOWN: {
                         auto* kd = reinterpret_cast<NMLVKEYDOWN*>(lp);
-                        if (kd->wVKey == VK_RETURN) { if (GetKeyState(VK_MENU) & 0x8000) ShowSelectedProperties(); else OpenSelectedItem(); }
-                        else if (kd->wVKey == VK_BACK) { fs::path p(g_exp.currentPath); if (p.has_parent_path() && p.parent_path() != p) LoadDirectory(p.parent_path().wstring(), true); }
-                        else if (kd->wVKey == VK_F2) RenameSelectedItem();
-                        else if (kd->wVKey == VK_F5) LoadDirectory(g_exp.currentPath, false);
-                        else if (kd->wVKey == VK_DELETE) DeleteSelectedItems();
+                        if (kd->wVKey == VK_RETURN && !(GetKeyState(VK_MENU) & 0x8000)) OpenSelectedItem();
                         return 0;
                     }
                 }
@@ -1829,6 +2071,9 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         return 0;
                     }
+                    case TVN_ITEMEXPANDEDW:
+                        SyncThinScrollbars();
+                        return 0;
                     case TVN_DELETEITEMW:
                         delete reinterpret_cast<std::wstring*>(reinterpret_cast<NMTREEVIEWW*>(lp)->itemOld.lParam);
                         return 0;
@@ -1848,6 +2093,10 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_exp.allEntries.clear(); g_exp.allEntries.shrink_to_fit();
             g_exp.visibleIndices.clear(); g_exp.visibleIndices.shrink_to_fit();
             g_exp.tabs.clear();
+            g_listScrollData.target = nullptr;
+            g_treeScrollData.target = nullptr;
+            g_exp.hwndTreeHost = g_exp.hwndTree = g_exp.hwndTreeScroll = nullptr;
+            g_exp.hwndListHost = g_exp.hwndList = g_exp.hwndListScroll = nullptr;
             g_exp.hwndMain = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
@@ -1898,16 +2147,32 @@ bool HandleExplorerAccelerator(const MSG& msg) {
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-    bool inList = (GetFocus() == g_exp.hwndList);
+    HWND focus = GetFocus();
+    bool inEdit = (focus == g_exp.hwndAddress || focus == g_exp.hwndSearch);
 
-    if (ctrl && msg.wParam == 'T') { AddNewTab(g_exp.currentPath.empty() ? L"C:\\" : g_exp.currentPath); return true; }
-    if (ctrl && msg.wParam == 'W') { CloseTabAt(g_exp.activeTab); return true; }
-    if (ctrl && msg.wParam == 'L') { SetFocus(g_exp.hwndAddress); SendMessageW(g_exp.hwndAddress, EM_SETSEL, 0, -1); return true; }
-    if (ctrl && msg.wParam == 'F') { SetFocus(g_exp.hwndSearch); SendMessageW(g_exp.hwndSearch, EM_SETSEL, 0, -1); return true; }
-    if (ctrl && shift && msg.wParam == 'N') { CreateNewFolder(); return true; }
-    if (ctrl && inList && msg.wParam == 'C') { CopyOrCutSelectedToClipboard(false); return true; }
-    if (ctrl && inList && msg.wParam == 'X') { CopyOrCutSelectedToClipboard(true); return true; }
-    if (ctrl && inList && msg.wParam == 'V') { PasteFromClipboard(); return true; }
+    if (ctrl && !shift && !alt && msg.wParam == 'T') { AddNewTab(g_exp.currentPath.empty() ? L"C:\\" : g_exp.currentPath); return true; }
+    if (ctrl && !shift && !alt && msg.wParam == 'W') { CloseTabAt(g_exp.activeTab); return true; }
+    if (ctrl && !alt && msg.wParam == VK_TAB && g_exp.tabs.size() > 1) {
+        int n = static_cast<int>(g_exp.tabs.size());
+        int next = shift ? ((g_exp.activeTab - 1 + n) % n) : ((g_exp.activeTab + 1) % n);
+        SwitchToTab(next);
+        return true;
+    }
+    if ((ctrl && !shift && msg.wParam == 'L') || (alt && msg.wParam == 'D') || (!ctrl && !alt && msg.wParam == VK_F4)) {
+        SetFocus(g_exp.hwndAddress); SendMessageW(g_exp.hwndAddress, EM_SETSEL, 0, -1); return true;
+    }
+    if ((ctrl && !shift && msg.wParam == 'F') || (!ctrl && !alt && msg.wParam == VK_F3)) {
+        SetFocus(g_exp.hwndSearch); SendMessageW(g_exp.hwndSearch, EM_SETSEL, 0, -1); return true;
+    }
+    if ((!ctrl && !alt && msg.wParam == VK_F5) || (ctrl && !shift && !alt && msg.wParam == 'R')) {
+        LoadDirectory(g_exp.currentPath, false); return true;
+    }
+    if (ctrl && !shift && !alt && msg.wParam == 'H') {
+        g_exp.showHidden = !g_exp.showHidden;
+        RECT rc{}; GetClientRect(g_exp.hwndMain, &rc); LayoutControls(rc.right, rc.bottom);
+        LoadDirectory(g_exp.currentPath, false);
+        return true;
+    }
     if (alt && msg.wParam == VK_LEFT) { if (g_exp.historyIndex > 0) { --g_exp.historyIndex; LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false); } return true; }
     if (alt && msg.wParam == VK_RIGHT) { if (g_exp.historyIndex >= 0 && static_cast<size_t>(g_exp.historyIndex + 1) < g_exp.history.size()) { ++g_exp.historyIndex; LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false); } return true; }
     if (alt && msg.wParam == VK_UP) { fs::path p(g_exp.currentPath); if (p.has_parent_path() && p.parent_path() != p) LoadDirectory(p.parent_path().wstring(), true); return true; }
@@ -1918,6 +2183,23 @@ bool HandleExplorerAccelerator(const MSG& msg) {
         RECT rc{}; GetClientRect(g_exp.hwndMain, &rc); LayoutControls(rc.right, rc.bottom);
         InvalidateRect(g_exp.hwndMain, nullptr, FALSE);
         return true;
+    }
+
+    if (!inEdit) {
+        if (ctrl && !shift && !alt && msg.wParam == 'A') { SelectAllItems(); return true; }
+        if (ctrl && shift && !alt && msg.wParam == 'C') { CopySelectedPathToClipboard(); return true; }
+        if (ctrl && !shift && !alt && msg.wParam == 'C') { CopyOrCutSelectedToClipboard(false); return true; }
+        if (ctrl && !shift && !alt && msg.wParam == 'X') { CopyOrCutSelectedToClipboard(true); return true; }
+        if (ctrl && !shift && !alt && msg.wParam == 'V') { PasteFromClipboard(); return true; }
+        if (ctrl && shift && !alt && msg.wParam == 'N') { CreateNewFolder(); return true; }
+        if (!ctrl && !alt && msg.wParam == VK_F2) { RenameSelectedItem(); return true; }
+        if (!ctrl && !alt && msg.wParam == VK_DELETE) { DeleteSelectedItems(shift); return true; }
+        if (!ctrl && !alt && msg.wParam == VK_BACK) {
+            fs::path p(g_exp.currentPath);
+            if (p.has_parent_path() && p.parent_path() != p) LoadDirectory(p.parent_path().wstring(), true);
+            return true;
+        }
+        if (alt && msg.wParam == VK_RETURN) { ShowSelectedProperties(); return true; }
     }
     return false;
 }
