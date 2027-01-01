@@ -2222,12 +2222,16 @@ LRESULT CALLBACK ExplorerCtxMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     }
                     bool hov = (static_cast<int>(i) == g_expCtx.hoverRow);
                     if (hov) {
-                        HBRUSH hb = CreateSolidBrush(COL_SURFACE_HOVER);
-                        HPEN hp = CreatePen(PS_SOLID, 1, COL_BORDER);
-                        HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
-                        RoundRect(mem, r.rc.left, r.rc.top, r.rc.right, r.rc.bottom, 6, 6);
-                        SelectObject(mem, ob); SelectObject(mem, op);
-                        DeleteObject(hb); DeleteObject(hp);
+                        Gdiplus::SolidBrush hb(Gdiplus::Color(255, 38, 48, 66));
+                        Gdiplus::GraphicsPath hp;
+                        float rx = static_cast<float>(r.rc.left), ry = static_cast<float>(r.rc.top);
+                        float rw = static_cast<float>(r.rc.right - r.rc.left), rh = static_cast<float>(r.rc.bottom - r.rc.top);
+                        hp.AddArc(rx, ry, 10.0f, 10.0f, 180.0f, 90.0f);
+                        hp.AddArc(rx + rw - 10.0f, ry, 10.0f, 10.0f, 270.0f, 90.0f);
+                        hp.AddArc(rx + rw - 10.0f, ry + rh - 10.0f, 10.0f, 10.0f, 0.0f, 90.0f);
+                        hp.AddArc(rx, ry + rh - 10.0f, 10.0f, 10.0f, 90.0f, 90.0f);
+                        hp.CloseFigure();
+                        g.FillPath(&hb, &hp);
                     }
                     DrawCtxIcon(g, r.icon, static_cast<float>(r.rc.left + 15), (r.rc.top + r.rc.bottom) * 0.5f, hov);
                     SetTextColor(mem, hov ? RGB(255, 255, 255) : COL_TEXT);
@@ -2309,8 +2313,8 @@ void ShowContextMenu(POINT screenPt) {
         }
     }
 
-    const int menuW = 224;
-    const int btnW = (menuW - 16 - 16) / 5; // 5 quick-action icon buttons across top
+    const int menuW = 208;
+    const int btnW = (menuW - 16 - 16) / 5;
     int qx = 8;
     const struct { int id; CtxIconKind ic; const wchar_t* tip; } qdefs[5] = {
         {IDM_FILE_CUT,    CtxIconKind::Cut,    L"Cut (Ctrl+X)"},
@@ -2324,14 +2328,14 @@ void ShowContextMenu(POINT screenPt) {
         qx += btnW + 4;
     }
 
-    int y = 45;
+    int y = 43;
     auto addRow = [&](int id, CtxIconKind ic, const std::wstring& lbl, const std::wstring& sc = L"") {
-        g_expCtx.rows.push_back(CtxRow{id, ic, lbl, sc, {6, y, menuW - 6, y + 25}});
-        y += 26;
+        g_expCtx.rows.push_back(CtxRow{id, ic, lbl, sc, {6, y, menuW - 6, y + 23}});
+        y += 24;
     };
     auto addSep = [&]() {
-        g_expCtx.rows.push_back(CtxRow{0, CtxIconKind::Open, L"", L"", {6, y, menuW - 6, y + 7}});
-        y += 8;
+        g_expCtx.rows.push_back(CtxRow{0, CtxIconKind::Open, L"", L"", {8, y, menuW - 8, y + 5}});
+        y += 6;
     };
 
     if (!selPaths.empty()) {
