@@ -171,6 +171,7 @@ struct ShellTrayData {
 struct TrayAppIcon {
     HWND ownerHwnd = nullptr;
     DWORD ownerPid = 0;
+    std::wstring ownerExeLower;
     UINT uID = 0;
     UINT callbackMsg = 0;
     UINT uVersion = 0;
@@ -475,6 +476,7 @@ struct ShellState {
     std::unordered_map<HWND, HICON> windowIconCache;
     std::unordered_map<HWND, std::pair<std::wstring, std::wstring>> windowExeCache;
     std::unordered_map<HWND, bool> windowIconOwned;
+    std::unordered_map<HWND, ULONGLONG> windowIconFallbackTick;
     std::unordered_map<HICON, std::unique_ptr<Gdiplus::Bitmap>> crispIconCache;
     std::vector<HWND> runningWinOrder;
 };
@@ -715,8 +717,14 @@ int GetIconPixelWidth(HICON hIcon) {
 
 HICON ExtractHighResIconForPath(const std::wstring& pathStr) {
     if (pathStr.empty()) return nullptr;
-    SHFILEINFOW sfi{};
     HICON ic = nullptr;
+    // 1. Direct PE icon extraction at 48x48 (fast, bypasses stale shell icon cache)
+    UINT iconId = 0;
+    if (PrivateExtractIconsW(pathStr.c_str(), 0, 48, 48, &ic, &iconId, 1, 0) > 0 && ic) {
+        return ic;
+    }
+    // 2. Shell 48x48 SHIL_EXTRALARGE image list
+    SHFILEINFOW sfi{};
     if (SHGetFileInfoW(pathStr.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
         IImageList* pImgList = nullptr;
         if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&pImgList))) && pImgList) {
@@ -724,6 +732,7 @@ HICON ExtractHighResIconForPath(const std::wstring& pathStr) {
             pImgList->Release();
         }
     }
+    // 3. Standard SHGFI_LARGEICON fallback
     if (!ic && SHGetFileInfoW(pathStr.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
         ic = sfi.hIcon;
     }
@@ -822,38 +831,105 @@ Gdiplus::Bitmap* GetCachedCrispIcon(HICON hIcon, int targetPx) {
     return raw;
 }
 
+std::wstring ResolveRealWindowExePath(HWND hwnd) {
+    std::wstring exe = GetWindowProcessExePath(hwnd);
+    if (_wcsicmp(ExeBaseNameLower(exe).c_str(), L"applicationframehost") == 0) {
+        // UWP apps are hosted by ApplicationFrameHost.exe; find the real child CoreWindow process
+        DWORD hostPid = 0;
+        GetWindowThreadProcessId(hwnd, &hostPid);
+        struct ChildSearch { DWORD hostPid; std::wstring foundExe; } cs{hostPid, L""};
+        EnumChildWindows(hwnd, [](HWND ch, LPARAM lp) -> BOOL {
+            auto* s = reinterpret_cast<ChildSearch*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(ch, &pid);
+            if (pid && pid != s->hostPid) {
+                std::wstring p = GetWindowProcessExePath(ch);
+                if (!p.empty()) { s->foundExe = std::move(p); return FALSE; }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&cs));
+        if (!cs.foundExe.empty()) return cs.foundExe;
+    }
+    return exe;
+}
+
 HICON ExtractIconForWindow(HWND hwnd) {
+    ULONGLONG now = GetTickCount64();
     auto it = g_shell.windowIconCache.find(hwnd);
-    if (it != g_shell.windowIconCache.end() && it->second) return it->second;
+    if (it != g_shell.windowIconCache.end() && it->second) {
+        auto fbIt = g_shell.windowIconFallbackTick.find(hwnd);
+        if (fbIt == g_shell.windowIconFallbackTick.end() || (now - fbIt->second) < 1800) {
+            return it->second;
+        }
+        // Retry resolving real icon for a window that previously fell back during startup
+        g_shell.crispIconCache.erase(it->second);
+        if (g_shell.windowIconOwned[hwnd]) DestroyIcon(it->second);
+        g_shell.windowIconCache.erase(it);
+        g_shell.windowIconOwned.erase(hwnd);
+        g_shell.windowIconFallbackTick.erase(fbIt);
+    }
 
     HICON hIcon = nullptr;
+    HICON smallWinIcon = nullptr;
     bool owns = false;
+    bool isFallback = false;
     DWORD_PTR res = 0;
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
-        HICON cand = reinterpret_cast<HICON>(res);
-        if (GetIconPixelWidth(cand) >= 32) hIcon = cand;
+
+    // 1. Prefer high-res window-supplied icon (>= 32px), and remember any smaller valid window icon
+    auto tryWinIcon = [&](HICON cand) {
+        if (!cand) return;
+        int w = GetIconPixelWidth(cand);
+        if (w >= 32) {
+            if (!hIcon) hIcon = cand;
+        } else if (w > 0 && !smallWinIcon) {
+            smallWinIcon = cand;
+        }
+    };
+
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 80, &res) && res) {
+        tryWinIcon(reinterpret_cast<HICON>(res));
     }
-    if (!hIcon) {
-        HICON clsIc = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
-        if (clsIc && GetIconPixelWidth(clsIc) >= 32) hIcon = clsIc;
+    if (!hIcon) tryWinIcon(reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON)));
+    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 60, &res) && res) {
+        tryWinIcon(reinterpret_cast<HICON>(res));
     }
+    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 60, &res) && res) {
+        tryWinIcon(reinterpret_cast<HICON>(res));
+    }
+    if (!hIcon) tryWinIcon(reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM)));
+
+    // 2. If no >=32px window icon, check executable's own PE icon (only if it has a real embedded icon, not a generic runtime!)
     if (!hIcon) {
-        std::wstring exe = GetWindowProcessExePath(hwnd);
+        std::wstring exe = ResolveRealWindowExePath(hwnd);
         if (!exe.empty()) {
-            hIcon = ExtractHighResIconForPath(exe);
-            if (hIcon) owns = true;
+            UINT iconId = 0;
+            HICON peIcon = nullptr;
+            if (PrivateExtractIconsW(exe.c_str(), 0, 48, 48, &peIcon, &iconId, 1, 0) > 0 && peIcon) {
+                hIcon = peIcon;
+                owns = true;
+            } else if (!smallWinIcon) {
+                hIcon = ExtractHighResIconForPath(exe);
+                if (hIcon) owns = true;
+            }
         }
     }
-    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
-        hIcon = reinterpret_cast<HICON>(res);
+
+    // 3. Use valid smaller window-supplied icon (e.g., PySide6/Electron/runtime app) rather than a generic exe icon
+    if (!hIcon && smallWinIcon) {
+        hIcon = smallWinIcon;
+        owns = false;
     }
-    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
-        hIcon = reinterpret_cast<HICON>(res);
+
+    // 4. Last resort: IDI_APPLICATION (marked as fallback so we retry once the app finishes loading!)
+    if (!hIcon) {
+        hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        owns = false;
+        isFallback = true;
     }
-    if (!hIcon) hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
-    if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+
     g_shell.windowIconCache[hwnd] = hIcon;
     g_shell.windowIconOwned[hwnd] = owns;
+    if (isFallback) g_shell.windowIconFallbackTick[hwnd] = now;
     return hIcon;
 }
 
@@ -2512,22 +2588,26 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (data->dwSignature == 0x34753423) {
                 HWND owner = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(data->nid.hWnd));
                 DWORD ownerPid = 0;
-                if (owner && IsWindow(owner)) GetWindowThreadProcessId(owner, &ownerPid);
+                std::wstring ownerExeLower;
+                if (owner && IsWindow(owner)) {
+                    GetWindowThreadProcessId(owner, &ownerPid);
+                    ownerExeLower = ExeBaseNameLower(GetWindowProcessExePath(owner));
+                }
                 UINT uid = data->nid.uID;
                 UINT flags = data->nid.uFlags;
                 bool hasGuid = ((flags & NIF_GUID) != 0) && (cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, guidItem) + sizeof(GUID));
-                std::wstring incomingTip;
-                if ((flags & NIF_TIP) && cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, szTip) + 128) {
-                    incomingTip.assign(data->nid.szTip, wcsnlen(data->nid.szTip, 128));
-                }
 
                 auto it = std::find_if(g_shell.trayIcons.begin(), g_shell.trayIcons.end(),
                     [&](const TrayAppIcon& t) {
                         if (hasGuid && t.hasGuid && memcmp(&t.guidItem, &data->nid.guidItem, sizeof(GUID)) == 0) return true;
                         if (t.ownerHwnd == owner && t.uID == uid) return true;
-                        if (data->dwMessage != NIM_DELETE && ownerPid != 0 && t.ownerPid == ownerPid) {
-                            if (t.uID == uid) return true;
-                            if (!incomingTip.empty() && !t.tip.empty() && _wcsicmp(t.tip.c_str(), incomingTip.c_str()) == 0) return true;
+                        if (data->dwMessage != NIM_DELETE) {
+                            // One tray slot per process PID (prevents duplicate tray icons from apps like IDM)
+                            if (ownerPid != 0 && t.ownerPid == ownerPid) return true;
+                            if (!ownerExeLower.empty() && t.ownerExeLower == ownerExeLower &&
+                                ownerExeLower != L"svchost" && ownerExeLower != L"rundll32" && ownerExeLower != L"explorer") {
+                                return true;
+                            }
                         }
                         return false;
                     });
@@ -2546,8 +2626,9 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (it != g_shell.trayIcons.end()) {
                         it->uVersion = ver;
                         if (ownerPid) it->ownerPid = ownerPid;
+                        if (!ownerExeLower.empty()) it->ownerExeLower = ownerExeLower;
                     } else {
-                        TrayAppIcon ti{owner, ownerPid, uid, 0, ver, {}, hasGuid, nullptr, L"", {}, false};
+                        TrayAppIcon ti{owner, ownerPid, ownerExeLower, uid, 0, ver, {}, hasGuid, nullptr, L"", {}, false};
                         if (hasGuid) ti.guidItem = data->nid.guidItem;
                         g_shell.trayIcons.push_back(std::move(ti));
                     }
@@ -2557,7 +2638,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (data->dwMessage == NIM_ADD || data->dwMessage == NIM_MODIFY) {
                     TrayAppIcon* target = nullptr;
                     if (it == g_shell.trayIcons.end()) {
-                        TrayAppIcon ti{owner, ownerPid, uid, 0, 0, {}, hasGuid, nullptr, L"", {}, false};
+                        TrayAppIcon ti{owner, ownerPid, ownerExeLower, uid, 0, 0, {}, hasGuid, nullptr, L"", {}, false};
                         if (hasGuid) ti.guidItem = data->nid.guidItem;
                         g_shell.trayIcons.push_back(std::move(ti));
                         target = &g_shell.trayIcons.back();
@@ -2565,6 +2646,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         target = &(*it);
                         if (owner) target->ownerHwnd = owner;
                         if (ownerPid) target->ownerPid = ownerPid;
+                        if (!ownerExeLower.empty()) target->ownerExeLower = ownerExeLower;
                         if (hasGuid) { target->hasGuid = true; target->guidItem = data->nid.guidItem; }
                     }
                     if (flags & NIF_MESSAGE) target->callbackMsg = data->nid.uCallbackMessage;
@@ -2985,6 +3067,7 @@ void RebuildTaskbarSlots(bool forceRebuild) {
             g_shell.crispIconCache.erase(it->second);
             if (g_shell.windowIconOwned[it->first] && it->second) DestroyIcon(it->second);
             g_shell.windowIconOwned.erase(it->first);
+            g_shell.windowIconFallbackTick.erase(it->first);
             it = g_shell.windowIconCache.erase(it);
         } else ++it;
     }
@@ -3010,9 +3093,19 @@ void RebuildTaskbarSlots(bool forceRebuild) {
         if (ti.hidden || !ti.hIcon) continue;
         DWORD pid = ti.ownerPid;
         if (pid == 0 && ti.ownerHwnd && IsWindow(ti.ownerHwnd)) GetWindowThreadProcessId(ti.ownerHwnd, &pid);
-        std::wstring dedupKey = (pid != 0)
-            ? (std::to_wstring(pid) + L"|" + ToLower(ti.tip))
-            : (std::to_wstring(reinterpret_cast<uintptr_t>(ti.ownerHwnd)) + L"|" + std::to_wstring(ti.uID));
+        std::wstring exeKey = ti.ownerExeLower;
+        if (exeKey.empty() && ti.ownerHwnd && IsWindow(ti.ownerHwnd)) {
+            exeKey = ExeBaseNameLower(GetWindowProcessExePath(ti.ownerHwnd));
+            ti.ownerExeLower = exeKey;
+        }
+        std::wstring dedupKey;
+        if (!exeKey.empty() && exeKey != L"svchost" && exeKey != L"rundll32" && exeKey != L"explorer") {
+            dedupKey = L"exe:" + exeKey;
+        } else if (pid != 0) {
+            dedupKey = L"pid:" + std::to_wstring(pid);
+        } else {
+            dedupKey = L"hw:" + std::to_wstring(reinterpret_cast<uintptr_t>(ti.ownerHwnd)) + L"|" + std::to_wstring(ti.uID);
+        }
         if (!seenTrayKeys.insert(dedupKey).second) continue;
         visibleTrayIndices.push_back(i);
     }
@@ -6396,6 +6489,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             g_shell.windowIconCache.clear();
             g_shell.windowIconOwned.clear();
+            g_shell.windowIconFallbackTick.clear();
             g_shell.windowExeCache.clear();
             g_shell.runningWinOrder.clear();
             g_shell.lastStateKey.clear();
