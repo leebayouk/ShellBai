@@ -1,9 +1,9 @@
-# ShellBai v1.0.16
+# ShellBai v1.0.17
 
 A single-executable, single-process native Win32 C++20 Windows 10 shell replacement and utility suite built for minimal RAM and background overhead.
 
-## What's New in v1.0.16
-- **Per-App Audio Mixer Inside Volume Flyout:** Clicking the Volume tray icon now enumerates active audio apps (browsers, Discord, games, media players) via Core Audio `IAudioSessionManager2` / `ISimpleAudioVolume` with individual app icons, mute buttons, smooth cyan sliders, and mouse-wheel control. All COM session pointers are released immediately when the flyout closes (0 KB idle overhead).
-- **Built-In Dark Run Dialog (`Win + R`):** Press `Win + R` (or right-click the Start button -> **Run**) to open a native dark Run dialog with persistent command history (`[RunHistory]` in `%LocalAppData%\ShellBai\ShellBai.ini`), `Browse...`, **Run as Administrator** (`Ctrl + Shift + Enter`), environment variable expansion, and direct `ExplorerBai` / `.cpl` routing. Destroyed cleanly on close.
-- **Smooth 60fps Click-Through Fn Volume OSD:** Pressing `Fn` volume keys (`Mute`, `Vol Down`, `Vol Up`) displays a sleek dark floating volume pill (`248x52`, bottom-center) with a smoothly eased 60fps cyan bar, dynamic speaker/mute icon, percentage readout, and smooth fade-in/fade-out without stealing focus from games.
-- **Zero-Allocation Taskbar & Suite-Wide Back-Buffers:** Added `windowExeCache` (eliminating per-second `OpenProcess` calls), `RefreshTaskbarVolumeOnly()` (zero `EnumWindows`/tooltip thrashing on volume ticks), and cached back-buffers across `Hub`, `RegBai`, `ExplorerBai`, `Taskbar`, `StartMenu`, and `VolOsd`.
+## What's New in v1.0.17
+- **Volume Flyout Anchored to Sound Icon + One-Click Audio Output Switcher:** Clicking the speaker icon now opens the Volume Flyout + Per-App Mixer directly above the sound icon, with a compact top device switcher pill (`IPolicyConfig`) to toggle between speakers, headphones, and monitor audio in one click.
+- **ExplorerBai Polish Pack:** Dimmed `Ctrl+X` cut state (`LVIS_CUT` + dimmed row text), mouse Back/Forward thumb buttons (`XBUTTON1`/`XBUTTON2`), middle-click tabs to close & middle-click folders/sidebar to open in a new tab, smart `F2` rename (selects filename before extension), `Ctrl+Z` undo for moves and renames, drag-and-drop onto folders & sidebar (`Ctrl` to copy), and quick **New Text (`.txt`)** / **New Batch (`.bat`)** actions.
+- **Desktop Upgrades:** Translucent marquee multi-select box, `Ctrl+Click` multi-select, `Ctrl+A` / `Ctrl+C` / `Ctrl+X` (dimmed cut icons) / `Ctrl+V` / `F2` rename directly on Desktop, plus a live empty/full **Recycle Bin** icon with **Empty Recycle Bin** on right-click.
+- **Taskbar & Window Management:** Native `Win+D` (Show Desktop) and `Win+Left/Right/Up/Down` window snapping, compact taskbar hover card with quick-close `X` button for running apps, and middle-click taskbar icons to open a fresh instance.

@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -46,6 +47,8 @@ enum ControlId : int {
     IDM_FILE_NEW_TAB = 2001,
     IDM_FILE_CLOSE_TAB,
     IDM_FILE_NEW_FOLDER,
+    IDM_FILE_NEW_TXT,
+    IDM_FILE_NEW_BAT,
     IDM_FILE_OPEN,
     IDM_FILE_OPEN_EXTERNAL,
     IDM_FILE_CUT,
@@ -126,6 +129,12 @@ struct ExplorerState {
 
     std::vector<ExplorerTab> tabs;
     std::vector<NavBtn> navBtns;
+    std::unordered_set<std::wstring> cutPaths;
+    std::vector<std::vector<std::pair<std::wstring, std::wstring>>> undoStack;
+    bool internalDragging = false;
+    std::vector<std::wstring> dragPaths;
+    int dropHoverListRow = -1;
+    HTREEITEM dropHoverTreeItem = nullptr;
     int activeTab = 0;
     int hoverTab = -1;
     int hoverNav = -1;
@@ -805,6 +814,33 @@ std::vector<std::wstring> GetSelectedPaths() {
     return out;
 }
 
+void PushUndoMoveBatch(std::vector<std::pair<std::wstring, std::wstring>>&& moves) {
+    if (moves.empty()) return;
+    g_exp.undoStack.push_back(std::move(moves));
+    if (g_exp.undoStack.size() > 20) g_exp.undoStack.erase(g_exp.undoStack.begin());
+}
+
+void UndoLastExplorerAction() {
+    if (g_exp.undoStack.empty()) return;
+    auto batch = std::move(g_exp.undoStack.back());
+    g_exp.undoStack.pop_back();
+    bool anyDone = false;
+    for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+        if (fs::exists(it->second) && !fs::exists(it->first)) {
+            if (MoveFileW(it->second.c_str(), it->first.c_str())) anyDone = true;
+        }
+    }
+    if (anyDone) LoadDirectory(g_exp.currentPath, false);
+}
+
+bool IsEntryCut(const FileEntry& e) {
+    if (g_exp.cutPaths.empty()) return false;
+    std::wstring full = g_exp.currentPath;
+    if (!full.empty() && full.back() != L'\\') full += L'\\';
+    full += e.name;
+    return g_exp.cutPaths.find(ToLower(full)) != g_exp.cutPaths.end();
+}
+
 void CopyOrCutSelectedToClipboard(bool isCut) {
     auto paths = GetSelectedPaths();
     if (paths.empty()) return;
@@ -831,27 +867,55 @@ void CopyOrCutSelectedToClipboard(bool isCut) {
         EmptyClipboard(); SetClipboardData(CF_HDROP, hDrop);
         if (hEffect) SetClipboardData(cfEffect, hEffect);
         CloseClipboard();
+        g_exp.cutPaths.clear();
+        if (isCut) {
+            for (const auto& p : paths) g_exp.cutPaths.insert(ToLower(p));
+        }
+        if (g_exp.hwndList) InvalidateRect(g_exp.hwndList, nullptr, FALSE);
     } else { GlobalFree(hDrop); if (hEffect) GlobalFree(hEffect); }
 }
 
-void ExecuteDropIntoCurrentFolder(HDROP hDrop, bool isMove) {
-    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+void TransferPathsToFolder(const std::vector<std::wstring>& paths, const std::wstring& destDir, bool isMove) {
+    if (paths.empty() || destDir.empty()) return;
     std::wstring srcList;
-    for (UINT i = 0; i < count; ++i) {
-        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-        std::wstring file(len, L'\0');
-        DragQueryFileW(hDrop, i, file.data(), len + 1);
-        srcList += file; srcList.push_back(L'\0');
+    std::vector<std::pair<std::wstring, std::wstring>> undoMoves;
+    for (const auto& p : paths) {
+        if (_wcsicmp(p.c_str(), destDir.c_str()) == 0) continue;
+        if (isMove && _wcsicmp(fs::path(p).parent_path().c_str(), destDir.c_str()) == 0) continue;
+        srcList += p; srcList.push_back(L'\0');
+        if (isMove) {
+            fs::path target = fs::path(destDir) / fs::path(p).filename();
+            undoMoves.emplace_back(p, target.wstring());
+        }
     }
     if (srcList.empty()) return;
     srcList.push_back(L'\0');
 
-    std::wstring dst = g_exp.currentPath;
+    std::wstring dst = destDir;
     dst.push_back(L'\0'); dst.push_back(L'\0');
 
     SHFILEOPSTRUCTW op{}; op.hwnd = g_exp.hwndMain; op.wFunc = isMove ? FO_MOVE : FO_COPY;
     op.pFrom = srcList.c_str(); op.pTo = dst.c_str(); op.fFlags = FOF_ALLOWUNDO;
-    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) LoadDirectory(g_exp.currentPath, false);
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+        if (isMove) {
+            g_exp.cutPaths.clear();
+            PushUndoMoveBatch(std::move(undoMoves));
+        }
+        LoadDirectory(g_exp.currentPath, false);
+    }
+}
+
+void ExecuteDropIntoCurrentFolder(HDROP hDrop, bool isMove) {
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> files;
+    files.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        std::wstring file(len, L'\0');
+        DragQueryFileW(hDrop, i, file.data(), len + 1);
+        if (!file.empty()) files.push_back(std::move(file));
+    }
+    TransferPathsToFolder(files, g_exp.currentPath, isMove);
 }
 
 void PasteFromClipboard() {
@@ -863,8 +927,10 @@ void PasteFromClipboard() {
     if (HANDLE hEffect = GetClipboardData(cfEffect)) {
         if (auto* eff = static_cast<const DWORD*>(GlobalLock(hEffect))) { dropEffect = *eff; GlobalUnlock(hEffect); }
     }
-    ExecuteDropIntoCurrentFolder(static_cast<HDROP>(hDrop), (dropEffect & DROPEFFECT_MOVE) != 0);
+    bool isMove = (dropEffect & DROPEFFECT_MOVE) != 0;
+    ExecuteDropIntoCurrentFolder(static_cast<HDROP>(hDrop), isMove);
     CloseClipboard();
+    if (isMove) { g_exp.cutPaths.clear(); if (g_exp.hwndList) InvalidateRect(g_exp.hwndList, nullptr, FALSE); }
 }
 
 void CalculateFolderSizeOnDemand() {
@@ -882,7 +948,7 @@ void CalculateFolderSizeOnDemand() {
     MessageBoxW(g_exp.hwndMain, info.c_str(), L"Folder Size - ExplorerBai", MB_ICONINFORMATION | MB_OK);
 }
 
-bool PromptDarkInput(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& value) {
+bool PromptDarkInput(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& value, bool selectBaseNameOnly = false) {
     struct PromptData { std::wstring text; bool accepted = false; HWND hEdit = nullptr; } data{value, false, nullptr};
     const wchar_t* clsName = L"ExplorerBaiDarkPromptDlg";
     WNDCLASSEXW wc{};
@@ -936,7 +1002,13 @@ bool PromptDarkInput(HWND parent, const wchar_t* title, const wchar_t* label, st
         SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
     }
 
-    EnableWindow(parent, FALSE); SetFocus(data.hEdit); SendMessageW(data.hEdit, EM_SETSEL, 0, -1);
+    EnableWindow(parent, FALSE); SetFocus(data.hEdit);
+    int selEnd = -1;
+    if (selectBaseNameOnly) {
+        size_t dot = value.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot > 0) selEnd = static_cast<int>(dot);
+    }
+    SendMessageW(data.hEdit, EM_SETSEL, 0, selEnd);
     MSG m{};
     while (IsWindow(dlg) && GetMessageW(&m, nullptr, 0, 0)) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) { SendMessageW(dlg, WM_COMMAND, IDOK, 0); continue; }
@@ -1097,15 +1169,33 @@ void CreateNewFolder() {
     LoadDirectory(g_exp.currentPath, false);
 }
 
+void CreateNewEmptyFile(const wchar_t* defaultName, const wchar_t* title) {
+    std::wstring name = defaultName;
+    if (!PromptDarkInput(g_exp.hwndMain, title, L"File name:", name, true) || name.empty()) return;
+    std::wstring full = g_exp.currentPath;
+    if (!full.empty() && full.back() != L'\\') full += L'\\';
+    full += name;
+    HANDLE hFile = CreateFileW(full.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        MessageBoxW(g_exp.hwndMain, L"Failed to create file (it may already exist).", L"ExplorerBai", MB_ICONERROR | MB_OK);
+        return;
+    }
+    CloseHandle(hFile);
+    LoadDirectory(g_exp.currentPath, false);
+}
+
 void RenameSelectedItem() {
     int idx = ListView_GetNextItem(g_exp.hwndList, -1, LVNI_SELECTED);
     if (idx < 0 || static_cast<size_t>(idx) >= g_exp.visibleIndices.size()) return;
     const auto& e = g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(idx)]];
     std::wstring newName = e.name;
-    if (!PromptDarkInput(g_exp.hwndMain, L"Rename", L"New name:", newName) || newName.empty() || newName == e.name) return;
+    if (!PromptDarkInput(g_exp.hwndMain, L"Rename", L"New name:", newName, !e.isDir) || newName.empty() || newName == e.name) return;
     std::wstring base = g_exp.currentPath;
     if (!base.empty() && base.back() != L'\\') base += L'\\';
-    if (!MoveFileW((base + e.name).c_str(), (base + newName).c_str())) { MessageBoxW(g_exp.hwndMain, L"Failed to rename item.", L"ExplorerBai", MB_ICONERROR | MB_OK); return; }
+    std::wstring srcPath = base + e.name;
+    std::wstring dstPath = base + newName;
+    if (!MoveFileW(srcPath.c_str(), dstPath.c_str())) { MessageBoxW(g_exp.hwndMain, L"Failed to rename item.", L"ExplorerBai", MB_ICONERROR | MB_OK); return; }
+    PushUndoMoveBatch({{srcPath, dstPath}});
     LoadDirectory(g_exp.currentPath, false);
 }
 
@@ -1446,7 +1536,129 @@ LRESULT CALLBACK ClipHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+void ClearInternalDragHighlights() {
+    if (g_exp.dropHoverListRow >= 0 && g_exp.hwndList) {
+        ListView_SetItemState(g_exp.hwndList, g_exp.dropHoverListRow, 0, LVIS_DROPHILITED);
+        g_exp.dropHoverListRow = -1;
+    }
+    if (g_exp.dropHoverTreeItem && g_exp.hwndTree) {
+        TreeView_SelectDropTarget(g_exp.hwndTree, nullptr);
+        g_exp.dropHoverTreeItem = nullptr;
+    }
+}
+
+void NavigateHistoryBackForward(bool forward) {
+    if (!forward) {
+        if (g_exp.historyIndex > 0) {
+            --g_exp.historyIndex;
+            LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false);
+        }
+    } else {
+        if (g_exp.historyIndex >= 0 && static_cast<size_t>(g_exp.historyIndex + 1) < g_exp.history.size()) {
+            ++g_exp.historyIndex;
+            LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false);
+        }
+    }
+}
+
 LRESULT CALLBACK ListScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_XBUTTONUP) {
+        WORD btn = GET_XBUTTON_WPARAM(wp);
+        if (btn == XBUTTON1) { NavigateHistoryBackForward(false); return TRUE; }
+        if (btn == XBUTTON2) { NavigateHistoryBackForward(true); return TRUE; }
+    }
+    if (msg == WM_MBUTTONUP) {
+        LVHITTESTINFO ht{};
+        ht.pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        int row = ListView_HitTest(hwnd, &ht);
+        if (row >= 0 && static_cast<size_t>(row) < g_exp.visibleIndices.size()) {
+            const auto& e = g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(row)]];
+            if (e.isDir) {
+                std::wstring full = g_exp.currentPath;
+                if (!full.empty() && full.back() != L'\\') full += L'\\';
+                full += e.name;
+                AddNewTab(full);
+                return 0;
+            }
+        }
+    }
+    if (msg == WM_MOUSEMOVE && g_exp.internalDragging) {
+        POINT scr{}; GetCursorPos(&scr);
+        POINT lpPt = scr; ScreenToClient(g_exp.hwndList, &lpPt);
+        POINT tpPt = scr; ScreenToClient(g_exp.hwndTree, &tpPt);
+        RECT lr{}, tr{};
+        GetClientRect(g_exp.hwndList, &lr);
+        GetClientRect(g_exp.hwndTree, &tr);
+
+        int newListRow = -1;
+        HTREEITEM newTreeItem = nullptr;
+        if (PtInRect(&lr, lpPt)) {
+            LVHITTESTINFO ht{}; ht.pt = lpPt;
+            int r = ListView_HitTest(g_exp.hwndList, &ht);
+            if (r >= 0 && static_cast<size_t>(r) < g_exp.visibleIndices.size() &&
+                g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(r)]].isDir) {
+                newListRow = r;
+            }
+        } else if (PtInRect(&tr, tpPt)) {
+            TVHITTESTINFO tvht{}; tvht.pt = tpPt;
+            HTREEITEM hti = TreeView_HitTest(g_exp.hwndTree, &tvht);
+            if (hti) {
+                TVITEMW tvi{}; tvi.mask = TVIF_PARAM; tvi.hItem = hti;
+                if (TreeView_GetItem(g_exp.hwndTree, &tvi) && tvi.lParam != 0) {
+                    auto* p = reinterpret_cast<std::wstring*>(tvi.lParam);
+                    if (p && !p->empty()) newTreeItem = hti;
+                }
+            }
+        }
+
+        if (newListRow != g_exp.dropHoverListRow) {
+            if (g_exp.dropHoverListRow >= 0) ListView_SetItemState(g_exp.hwndList, g_exp.dropHoverListRow, 0, LVIS_DROPHILITED);
+            g_exp.dropHoverListRow = newListRow;
+            if (newListRow >= 0) ListView_SetItemState(g_exp.hwndList, newListRow, LVIS_DROPHILITED, LVIS_DROPHILITED);
+        }
+        if (newTreeItem != g_exp.dropHoverTreeItem) {
+            g_exp.dropHoverTreeItem = newTreeItem;
+            TreeView_SelectDropTarget(g_exp.hwndTree, newTreeItem);
+        }
+        SetCursor(LoadCursorW(nullptr, (newListRow >= 0 || newTreeItem) ? IDC_HAND : IDC_NO));
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP && g_exp.internalDragging) {
+        int targetRow = g_exp.dropHoverListRow;
+        HTREEITEM targetTree = g_exp.dropHoverTreeItem;
+        auto paths = std::move(g_exp.dragPaths);
+        g_exp.internalDragging = false;
+        ClearInternalDragHighlights();
+        ReleaseCapture();
+
+        std::wstring destDir;
+        if (targetRow >= 0 && static_cast<size_t>(targetRow) < g_exp.visibleIndices.size()) {
+            const auto& e = g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(targetRow)]];
+            if (e.isDir) {
+                destDir = g_exp.currentPath;
+                if (!destDir.empty() && destDir.back() != L'\\') destDir += L'\\';
+                destDir += e.name;
+            }
+        } else if (targetTree) {
+            TVITEMW tvi{}; tvi.mask = TVIF_PARAM; tvi.hItem = targetTree;
+            if (TreeView_GetItem(g_exp.hwndTree, &tvi) && tvi.lParam != 0) {
+                auto* p = reinterpret_cast<std::wstring*>(tvi.lParam);
+                if (p && !p->empty()) destDir = *p;
+            }
+        }
+        if (!destDir.empty() && !paths.empty()) {
+            bool isCopy = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            TransferPathsToFolder(paths, destDir, !isCopy);
+        }
+        return 0;
+    }
+    if (msg == WM_CAPTURECHANGED && g_exp.internalDragging) {
+        g_exp.internalDragging = false;
+        g_exp.dragPaths.clear();
+        ClearInternalDragHighlights();
+        return 0;
+    }
+
     LRESULT res = CallWindowProcW(g_exp.origListProc, hwnd, msg, wp, lp);
     if (msg == WM_VSCROLL || msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE || msg == LVM_SCROLL || msg == LVM_SETITEMCOUNT || msg == LVM_SETCOLUMNWIDTH) {
         if (g_exp.hwndListScroll) InvalidateRect(g_exp.hwndListScroll, nullptr, FALSE);
@@ -1462,6 +1674,23 @@ LRESULT CALLBACK ListScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT CALLBACK TreeScrollSyncProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_XBUTTONUP) {
+        WORD btn = GET_XBUTTON_WPARAM(wp);
+        if (btn == XBUTTON1) { NavigateHistoryBackForward(false); return TRUE; }
+        if (btn == XBUTTON2) { NavigateHistoryBackForward(true); return TRUE; }
+    }
+    if (msg == WM_MBUTTONUP) {
+        TVHITTESTINFO ht{};
+        ht.pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        HTREEITEM hti = TreeView_HitTest(hwnd, &ht);
+        if (hti) {
+            TVITEMW tvi{}; tvi.mask = TVIF_PARAM; tvi.hItem = hti;
+            if (TreeView_GetItem(hwnd, &tvi) && tvi.lParam != 0) {
+                auto* p = reinterpret_cast<std::wstring*>(tvi.lParam);
+                if (p && !p->empty()) { AddNewTab(*p); return 0; }
+            }
+        }
+    }
     LRESULT res = CallWindowProcW(g_exp.origTreeProc, hwnd, msg, wp, lp);
     if (msg == WM_VSCROLL || msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_SIZE) {
         if (g_exp.hwndTreeScroll) InvalidateRect(g_exp.hwndTreeScroll, nullptr, FALSE);
@@ -2122,6 +2351,8 @@ void ShowContextMenu(POINT screenPt) {
 
     addSep();
     addRow(IDM_FILE_NEW_FOLDER, CtxIconKind::NewFolder, L"New Folder", L"Ctrl+Shift+N");
+    addRow(IDM_FILE_NEW_TXT, CtxIconKind::Rename, L"New Text (.txt)");
+    addRow(IDM_FILE_NEW_BAT, CtxIconKind::Terminal, L"New Batch (.bat)");
     addRow(IDM_FILE_OPEN_TERMINAL, CtxIconKind::Terminal, L"Open in Terminal");
     addRow(IDM_FILE_OPEN_POWERSHELL, CtxIconKind::PowerShell, L"Open in PowerShell");
     addRow(IDM_FILE_FOLDER_SIZE, CtxIconKind::FolderSize, L"Folder Size");
@@ -2287,7 +2518,11 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 PWSTR desktop = nullptr;
                 if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop) { startDir = desktop; CoTaskMemFree(desktop); }
             }
-            g_exp.tabs.clear(); g_exp.activeTab = 0;
+            g_exp.tabs.clear();
+            g_exp.cutPaths.clear();
+            g_exp.undoStack.clear();
+            g_exp.dragPaths.clear();
+            g_exp.internalDragging = false; g_exp.activeTab = 0;
             AddNewTab(startDir);
             return 0;
         }
@@ -2390,6 +2625,21 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP:
             if (g_exp.draggingSplitter) { g_exp.draggingSplitter = false; ReleaseCapture(); return 0; }
             break;
+        case WM_MBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (g_exp.tabs.size() > 1) {
+                for (size_t i = 0; i < g_exp.tabs.size(); ++i) {
+                    if (PtInRect(&g_exp.tabs[i].rc, pt)) { CloseTabAt(static_cast<int>(i)); return 0; }
+                }
+            }
+            return 0;
+        }
+        case WM_XBUTTONUP: {
+            WORD btn = GET_XBUTTON_WPARAM(wp);
+            if (btn == XBUTTON1) { NavigateHistoryBackForward(false); return TRUE; }
+            if (btn == XBUTTON2) { NavigateHistoryBackForward(true); return TRUE; }
+            break;
+        }
 
         case WM_COMMAND: {
             int id = LOWORD(wp);
@@ -2405,6 +2655,8 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_FILE_CLOSE_TAB: CloseTabAt(g_exp.activeTab); return 0;
                 case IDM_VIEW_REFRESH: LoadDirectory(g_exp.currentPath, false); return 0;
                 case IDM_FILE_NEW_FOLDER: CreateNewFolder(); return 0;
+                case IDM_FILE_NEW_TXT: CreateNewEmptyFile(L"New Text Document.txt", L"New Text File"); return 0;
+                case IDM_FILE_NEW_BAT: CreateNewEmptyFile(L"script.bat", L"New Batch File"); return 0;
                 case IDM_FILE_OPEN: OpenSelectedItem(); return 0;
                 case IDM_FILE_OPEN_EXTERNAL: {
                     auto sel = GetSelectedPaths();
@@ -2453,6 +2705,10 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         auto& e = g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(row)]];
                         EnsureEntryShellInfo(e);
                         if (disp->item.mask & LVIF_IMAGE) disp->item.iImage = e.iconIndex;
+                        if (disp->item.mask & LVIF_STATE) {
+                            disp->item.stateMask = LVIS_CUT;
+                            disp->item.state = IsEntryCut(e) ? LVIS_CUT : 0;
+                        }
                         if ((disp->item.mask & LVIF_TEXT) && disp->item.pszText && disp->item.cchTextMax > 0) {
                             size_t maxLen = static_cast<size_t>(disp->item.cchTextMax);
                             switch (disp->item.iSubItem) {
@@ -2461,6 +2717,32 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 case 2: wcsncpy_s(disp->item.pszText, maxLen, e.typeStr.c_str(), _TRUNCATE); break;
                                 case 3: wcsncpy_s(disp->item.pszText, maxLen, e.sizeStr.c_str(), _TRUNCATE); break;
                             }
+                        }
+                        return 0;
+                    }
+                    case NM_CUSTOMDRAW: {
+                        auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+                        if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                            int row = static_cast<int>(cd->nmcd.dwItemSpec);
+                            if (row >= 0 && static_cast<size_t>(row) < g_exp.visibleIndices.size()) {
+                                const auto& e = g_exp.allEntries[g_exp.visibleIndices[static_cast<size_t>(row)]];
+                                if (IsEntryCut(e)) {
+                                    cd->clrText = RGB(122, 134, 152);
+                                    return CDRF_NEWFONT;
+                                }
+                            }
+                        }
+                        return CDRF_DODEFAULT;
+                    }
+                    case LVN_BEGINDRAG: {
+                        auto paths = GetSelectedPaths();
+                        if (!paths.empty()) {
+                            g_exp.dragPaths = std::move(paths);
+                            g_exp.internalDragging = true;
+                            g_exp.dropHoverListRow = -1;
+                            g_exp.dropHoverTreeItem = nullptr;
+                            SetCapture(g_exp.hwndList);
                         }
                         return 0;
                     }
@@ -2631,6 +2913,7 @@ bool HandleExplorerAccelerator(const MSG& msg) {
         if (ctrl && !shift && !alt && msg.wParam == 'C') { CopyOrCutSelectedToClipboard(false); return true; }
         if (ctrl && !shift && !alt && msg.wParam == 'X') { CopyOrCutSelectedToClipboard(true); return true; }
         if (ctrl && !shift && !alt && msg.wParam == 'V') { PasteFromClipboard(); return true; }
+        if (ctrl && !shift && !alt && msg.wParam == 'Z') { UndoLastExplorerAction(); return true; }
         if (ctrl && shift && !alt && msg.wParam == 'N') { CreateNewFolder(); return true; }
         if (ctrl && shift && !alt && msg.wParam == 'P') {
             std::wstring args = L"-NoExit -Command \"Set-Location -LiteralPath '" + g_exp.currentPath + L"'\"";
