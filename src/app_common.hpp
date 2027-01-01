@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.17"
+#define SHELLBAI_VERSION_W L"1.0.18"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -173,6 +173,7 @@ inline void ForceWindowToForeground(HWND hwnd) {
 void OpenHubWindow(bool autoApplyPending = false);
 void OpenShellTaskbar();
 void CloseShellTaskbar();
+void NotifyShellRecycleBinChanged();
 void OpenExplorerWindow();
 void OpenExplorerAtPath(const std::wstring& path);
 void OpenRegWindow();

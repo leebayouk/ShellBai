@@ -1214,7 +1214,10 @@ void DeleteSelectedItems(bool permanent = false) {
     doubleNull.push_back(L'\0');
     SHFILEOPSTRUCTW op{}; op.hwnd = g_exp.hwndMain; op.wFunc = FO_DELETE; op.pFrom = doubleNull.c_str();
     op.fFlags = permanent ? 0 : FOF_ALLOWUNDO;
-    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) LoadDirectory(g_exp.currentPath, false);
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+        LoadDirectory(g_exp.currentPath, false);
+        if (!permanent) NotifyShellRecycleBinChanged();
+    }
 }
 
 void ShowSelectedProperties() {
