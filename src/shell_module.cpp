@@ -26,10 +26,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr int TASKBAR_HEIGHT = 42;
+constexpr int TASKBAR_HEIGHT = 48;
 constexpr BYTE TASKBAR_ALPHA = 232;
 constexpr UINT TIMER_REFRESH_ID = 1;
 constexpr UINT TIMER_CLIP_DEFER_ID = 2;
+constexpr UINT TIMER_TOAST_HIDE_ID = 3;
 constexpr UINT HOTKEY_SEARCH_ID = 101;
 constexpr UINT HOTKEY_START_ID = 103;
 constexpr UINT HOTKEY_CLIP_ID = 104;
@@ -38,6 +39,7 @@ constexpr UINT WM_SHELLBAI_TOGGLE_START = WM_APP + 100;
 constexpr UINT WM_SHELLBAI_TASKMGR = WM_APP + 101;
 constexpr UINT WM_SHELLBAI_SHORTCUTS_READY = WM_APP + 102;
 constexpr UINT WM_SHELLBAI_SNIP = WM_APP + 103;
+constexpr UINT WM_SHELLBAI_PRINTSCREEN = WM_APP + 104;
 
 enum ShellControlId : int {
     ID_START_SEARCH = 3001,
@@ -191,6 +193,7 @@ struct ShellState {
     HWND hwndBar = nullptr;
     HWND hwndTooltip = nullptr;
     HWND hwndStartTooltip = nullptr;
+    HWND hwndToast = nullptr;
     HWND hwndStartPopup = nullptr;
     HWND hwndSearchPopup = nullptr;
     HWND hwndClipPopup = nullptr;
@@ -212,7 +215,12 @@ struct ShellState {
     HBRUSH hPopupInput = nullptr;
     HHOOK hKbHook = nullptr;
 
-    std::unique_ptr<Gdiplus::Image> wallpaperImg;
+    HDC deskWallDC = nullptr;
+    HBITMAP deskWallBmp = nullptr;
+    HGDIOBJ deskWallOld = nullptr;
+    int deskWallW = 0;
+    int deskWallH = 0;
+    std::wstring cachedWallpaperPath;
     std::vector<DesktopEntry> desktopItems;
     int selectedDeskIdx = -1;
     int hoverDeskIdx = -1;
@@ -240,6 +248,13 @@ struct ShellState {
     bool hasSavedMinMetrics = false;
     bool shortcutsLoading = false;
     bool shortcutsLoaded = false;
+    HDC barBufDC = nullptr;
+    HBITMAP barBufBmp = nullptr;
+    HGDIOBJ barBufOld = nullptr;
+    int barBufW = 0;
+    int barBufH = 0;
+    int trayPollTick = 0;
+    std::wstring toastText;
     int startHoverTile = -1;
     int startHoverRail = -1;
     std::vector<size_t> startFiltered;
@@ -352,6 +367,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                     INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
                     SendInput(1, &dummy, sizeof(dummy));
                     PostMessageW(g_shell.hwndBar, WM_SHELLBAI_SNIP, 0, 0);
+                    return 1;
+                }
+                if (kb->vkCode == VK_SNAPSHOT && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(1, &dummy, sizeof(dummy));
+                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_PRINTSCREEN, 0, 0);
                     return 1;
                 }
             }
@@ -527,19 +548,70 @@ void ReloadShellConfig() {
 // ==============================================================================
 // Desktop Wallpaper & Desktop Icons Host (HWND_BOTTOM)
 // ==============================================================================
+void FreeDesktopWallpaperCache() {
+    if (g_shell.deskWallDC) {
+        if (g_shell.deskWallOld) SelectObject(g_shell.deskWallDC, g_shell.deskWallOld);
+        DeleteDC(g_shell.deskWallDC);
+        g_shell.deskWallDC = nullptr;
+        g_shell.deskWallOld = nullptr;
+    }
+    if (g_shell.deskWallBmp) { DeleteObject(g_shell.deskWallBmp); g_shell.deskWallBmp = nullptr; }
+    g_shell.deskWallW = g_shell.deskWallH = 0;
+}
+
+void BuildDesktopWallpaperCache(int w, int h, bool forceReload = false) {
+    if (w <= 0 || h <= 0) return;
+    wchar_t wpPath[MAX_PATH]{};
+    std::wstring pathStr;
+    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, wpPath, 0) && wpPath[0] && fs::exists(wpPath)) {
+        pathStr = wpPath;
+    }
+    if (!forceReload && g_shell.deskWallDC && g_shell.deskWallW == w && g_shell.deskWallH == h && pathStr == g_shell.cachedWallpaperPath) {
+        return;
+    }
+
+    FreeDesktopWallpaperCache();
+    HDC screenDC = GetDC(nullptr);
+    g_shell.deskWallDC = CreateCompatibleDC(screenDC);
+    g_shell.deskWallBmp = CreateCompatibleBitmap(screenDC, w, h);
+    g_shell.deskWallOld = SelectObject(g_shell.deskWallDC, g_shell.deskWallBmp);
+    g_shell.deskWallW = w;
+    g_shell.deskWallH = h;
+    g_shell.cachedWallpaperPath = pathStr;
+
+    bool painted = false;
+    if (!pathStr.empty()) {
+        Gdiplus::Image img(pathStr.c_str());
+        if (img.GetLastStatus() == Gdiplus::Ok && img.GetWidth() > 0 && img.GetHeight() > 0) {
+            Gdiplus::Graphics g(g_shell.deskWallDC);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            double iw = static_cast<double>(img.GetWidth());
+            double ih = static_cast<double>(img.GetHeight());
+            double scale = std::max<double>(static_cast<double>(w) / iw, static_cast<double>(h) / ih);
+            int dw = static_cast<int>(iw * scale);
+            int dh = static_cast<int>(ih * scale);
+            g.DrawImage(&img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+            painted = true;
+        }
+    }
+    if (!painted) {
+        RECT full{0, 0, w, h};
+        HBRUSH bg = CreateSolidBrush(RGB(14, 42, 78));
+        FillRect(g_shell.deskWallDC, &full, bg);
+        DeleteObject(bg);
+    }
+    ReleaseDC(nullptr, screenDC);
+}
+
 void ClearDesktopItems() {
     for (auto& d : g_shell.desktopItems) if (d.hIcon) DestroyIcon(d.hIcon);
     g_shell.desktopItems.clear();
 }
 
 void LoadWallpaperAndDesktopIcons() {
-    wchar_t wpPath[MAX_PATH]{};
-    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, wpPath, 0) && wpPath[0] && fs::exists(wpPath)) {
-        auto img = std::make_unique<Gdiplus::Image>(wpPath);
-        if (img->GetLastStatus() == Gdiplus::Ok && img->GetWidth() > 0 && img->GetHeight() > 0) {
-            g_shell.wallpaperImg = std::move(img);
-        }
-    }
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = std::max<int>(100, GetSystemMetrics(SM_CYSCREEN) - TASKBAR_HEIGHT);
+    BuildDesktopWallpaperCache(sw, sh, true);
 
     ClearDesktopItems();
     const KNOWNFOLDERID dirs[] = {FOLDERID_Desktop, FOLDERID_PublicDesktop};
@@ -832,7 +904,7 @@ LRESULT CALLBACK SnipOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SetBkMode(mem, TRANSPARENT);
                     SelectObject(mem, g_shell.hSmallFont);
                     SetTextColor(mem, RGB(0, 198, 248));
-                    DrawTextW(mem, dimBuf, -1, &tagRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(mem, dimBuf, -1, &tagRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
             } else {
                 RECT hintRc{(g_snip.vw - 290) / 2, 18, (g_snip.vw + 290) / 2, 46};
@@ -845,7 +917,7 @@ LRESULT CALLBACK SnipOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetBkMode(mem, TRANSPARENT);
                 SelectObject(mem, g_shell.hSmallFont);
                 SetTextColor(mem, RGB(236, 242, 248));
-                DrawTextW(mem, L"Drag to snip to clipboard  |  Esc / Right-click to cancel", -1, &hintRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem, L"Drag to snip to clipboard  |  Esc / Right-click to cancel", -1, &hintRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
 
             SelectObject(src, oldSrc);
@@ -955,59 +1027,234 @@ void StartRegionSnipper() {
     }
 }
 
-void PaintDesktopHost(HWND hwnd, HDC hdc) {
+bool GetPngEncoderClsid(CLSID& outClsid) {
+    UINT num = 0, size = 0;
+    if (Gdiplus::GetImageEncodersSize(&num, &size) != Gdiplus::Ok || size == 0) return false;
+    std::vector<BYTE> buf(size);
+    auto* codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+    if (Gdiplus::GetImageEncoders(num, size, codecs) != Gdiplus::Ok) return false;
+    for (UINT i = 0; i < num; ++i) {
+        if (codecs[i].MimeType && wcscmp(codecs[i].MimeType, L"image/png") == 0) {
+            outClsid = codecs[i].Clsid;
+            return true;
+        }
+    }
+    return false;
+}
+
+LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(18, 22, 30));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0, 198, 248));
+        HGDIOBJ ob = SelectObject(hdc, bg), op = SelectObject(hdc, pen);
+        RoundRect(hdc, 0, 0, rc.right, rc.bottom, 10, 10);
+        SelectObject(hdc, ob); SelectObject(hdc, op);
+        DeleteObject(bg); DeleteObject(pen);
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_shell.hSmallFont);
+        SetTextColor(hdc, RGB(236, 242, 248));
+        DrawTextW(hdc, g_shell.toastText.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ShowBriefToast(const std::wstring& message) {
+    if (!g_shell.hwndBar) return;
+    g_shell.toastText = message;
+    if (!g_shell.hwndToast) {
+        static bool regToast = false;
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        if (!regToast) {
+            WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = ToastWndProc; wc.hInstance = hInst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"ShellBaiToastWnd";
+            RegisterClassExW(&wc);
+            regToast = true;
+        }
+        g_shell.hwndToast = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShellBaiToastWnd", L"",
+            WS_POPUP, 0, 0, 280, 34, g_shell.hwndBar, nullptr, hInst, nullptr);
+    }
+    if (g_shell.hwndToast) {
+        int sw = GetSystemMetrics(SM_CXSCREEN);
+        int sh = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(g_shell.hwndToast, HWND_TOPMOST, sw - 296, sh - TASKBAR_HEIGHT - 46, 280, 34, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(g_shell.hwndToast, nullptr, FALSE);
+        SetTimer(g_shell.hwndBar, TIMER_TOAST_HIDE_ID, 1500, nullptr);
+    }
+}
+
+void CaptureFullScreenScreenshot() {
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return;
+
+    HDC screenDC = GetDC(nullptr);
+    HDC memDC = CreateCompatibleDC(screenDC);
+    HBITMAP hBmp = CreateCompatibleBitmap(screenDC, vw, vh);
+    HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
+    BitBlt(memDC, 0, 0, vw, vh, screenDC, vx, vy, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+
+    // 1. Copy 24-bit CF_DIB to clipboard for instant Ctrl+V pasting
+    DWORD stride = static_cast<DWORD>((vw * 3 + 3) & ~3);
+    DWORD imgBytes = stride * static_cast<DWORD>(vh);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + imgBytes);
+    if (hMem) {
+        if (BYTE* ptr = static_cast<BYTE*>(GlobalLock(hMem))) {
+            auto* bih = reinterpret_cast<BITMAPINFOHEADER*>(ptr);
+            ZeroMemory(bih, sizeof(BITMAPINFOHEADER));
+            bih->biSize = sizeof(BITMAPINFOHEADER);
+            bih->biWidth = vw;
+            bih->biHeight = vh;
+            bih->biPlanes = 1;
+            bih->biBitCount = 24;
+            bih->biCompression = BI_RGB;
+            bih->biSizeImage = imgBytes;
+
+            BITMAPINFO bi{}; bi.bmiHeader = *bih;
+            GetDIBits(memDC, hBmp, 0, static_cast<UINT>(vh), ptr + sizeof(BITMAPINFOHEADER), &bi, DIB_RGB_COLORS);
+            GlobalUnlock(hMem);
+
+            if (OpenClipboard(g_shell.hwndBar)) {
+                g_shell.ignoreNextClipboard = true;
+                EmptyClipboard();
+                SetClipboardData(CF_DIB, hMem);
+                CloseClipboard();
+                hMem = nullptr;
+            }
+        }
+        if (hMem) GlobalFree(hMem);
+    }
+
+    // 2. Save lossless PNG to Pictures\Screenshots\Screenshot (N).png
+    fs::path shotDir;
+    PWSTR picDir = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &picDir)) && picDir) {
+        shotDir = fs::path(picDir) / L"Screenshots";
+        CoTaskMemFree(picDir);
+    } else {
+        shotDir = fs::path(GetUserProfileDir()) / L"Pictures" / L"Screenshots";
+    }
+    std::error_code ec;
+    fs::create_directories(shotDir, ec);
+
+    std::wstring fileName = L"Screenshot (1).png";
+    fs::path outPath = shotDir / fileName;
+    for (int idx = 1; idx < 10000; ++idx) {
+        fileName = L"Screenshot (" + std::to_wstring(idx) + L").png";
+        outPath = shotDir / fileName;
+        if (!fs::exists(outPath)) break;
+    }
+
+    bool savedPng = false;
+    CLSID pngClsid{};
+    if (GetPngEncoderClsid(pngClsid)) {
+        std::unique_ptr<Gdiplus::Bitmap> gdipBmp(Gdiplus::Bitmap::FromHBITMAP(hBmp, nullptr));
+        if (gdipBmp && gdipBmp->Save(outPath.c_str(), &pngClsid, nullptr) == Gdiplus::Ok) {
+            savedPng = true;
+        }
+    }
+
+    DeleteObject(hBmp);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
+    TrimProcessWorkingSet();
+
+    ShowBriefToast(savedPng ? (L"Saved: " + fileName) : L"Screenshot copied to clipboard");
+}
+
+void InvalidateDesktopItem(HWND hwnd, int idx) {
+    if (!hwnd || idx < 0 || static_cast<size_t>(idx) >= g_shell.desktopItems.size()) return;
+    RECT r = g_shell.desktopItems[static_cast<size_t>(idx)].rc;
+    InflateRect(&r, 3, 3);
+    InvalidateRect(hwnd, &r, FALSE);
+}
+
+void PaintDesktopHost(HWND hwnd, HDC hdc, const RECT& dirty) {
     RECT rc{}; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
+    int dx = std::max<int>(0, static_cast<int>(dirty.left));
+    int dy = std::max<int>(0, static_cast<int>(dirty.top));
+    int dr = std::min<int>(w, static_cast<int>(dirty.right));
+    int db = std::min<int>(h, static_cast<int>(dirty.bottom));
+    int dw = dr - dx;
+    int dh = db - dy;
+    if (dw <= 0 || dh <= 0) return;
+
+    BuildDesktopWallpaperCache(w, h, false);
+
     HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, dw, dh);
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-    if (g_shell.wallpaperImg) {
-        Gdiplus::Graphics g(mem);
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        double iw = static_cast<double>(g_shell.wallpaperImg->GetWidth());
-        double ih = static_cast<double>(g_shell.wallpaperImg->GetHeight());
-        double scale = std::max(w / iw, h / ih);
-        int dw = static_cast<int>(iw * scale);
-        int dh = static_cast<int>(ih * scale);
-        g.DrawImage(g_shell.wallpaperImg.get(), (w - dw) / 2, (h - dh) / 2, dw, dh);
+    if (g_shell.deskWallDC) {
+        BitBlt(mem, 0, 0, dw, dh, g_shell.deskWallDC, dx, dy, SRCCOPY);
     } else {
+        RECT localRc{0, 0, dw, dh};
         HBRUSH bg = CreateSolidBrush(RGB(14, 42, 78));
-        FillRect(mem, &rc, bg);
+        FillRect(mem, &localRc, bg);
         DeleteObject(bg);
     }
 
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_shell.hSmallFont);
 
+    RECT dirtyNorm{dx, dy, dr, db};
+    Gdiplus::Graphics g(mem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
     for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) {
         const auto& d = g_shell.desktopItems[i];
+        RECT dummyInter{};
+        if (!IntersectRect(&dummyInter, &d.rc, &dirtyNorm)) continue;
+
+        int lx = d.rc.left - dx;
+        int ly = d.rc.top - dy;
+        int lw = d.rc.right - d.rc.left;
+        int lh = d.rc.bottom - d.rc.top;
+
         bool sel = (static_cast<int>(i) == g_shell.selectedDeskIdx);
         bool hov = (static_cast<int>(i) == g_shell.hoverDeskIdx);
         if (sel || hov) {
-            HBRUSH hi = CreateSolidBrush(sel ? RGB(30, 105, 165) : RGB(40, 68, 105));
-            HPEN hp = CreatePen(PS_SOLID, 1, sel ? RGB(0, 195, 245) : RGB(90, 130, 180));
-            HGDIOBJ ob = SelectObject(mem, hi), op = SelectObject(mem, hp);
-            RoundRect(mem, d.rc.left, d.rc.top, d.rc.right, d.rc.bottom, 6, 6);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(hi); DeleteObject(hp);
+            Gdiplus::GraphicsPath path;
+            float r = 6.0f, diam = r * 2.0f;
+            float fx = static_cast<float>(lx), fy = static_cast<float>(ly);
+            float fw = static_cast<float>(lw), fh = static_cast<float>(lh);
+            path.AddArc(fx, fy, diam, diam, 180.0f, 90.0f);
+            path.AddArc(fx + fw - diam, fy, diam, diam, 270.0f, 90.0f);
+            path.AddArc(fx + fw - diam, fy + fh - diam, diam, diam, 0.0f, 90.0f);
+            path.AddArc(fx, fy + fh - diam, diam, diam, 90.0f, 90.0f);
+            path.CloseFigure();
+
+            Gdiplus::SolidBrush fill(sel ? Gdiplus::Color(86, 0, 178, 235) : Gdiplus::Color(52, 255, 255, 255));
+            Gdiplus::Pen border(sel ? Gdiplus::Color(215, 0, 205, 255) : Gdiplus::Color(115, 255, 255, 255), 1.0f);
+            g.FillPath(&fill, &path);
+            g.DrawPath(&border, &path);
         }
 
-        int icX = (d.rc.left + d.rc.right) / 2 - 16;
-        if (d.hIcon) DrawIconEx(mem, icX, d.rc.top + 8, d.hIcon, 32, 32, 0, nullptr, DI_NORMAL);
+        int icX = lx + lw / 2 - 16;
+        if (d.hIcon) DrawIconEx(mem, icX, ly + 8, d.hIcon, 32, 32, 0, nullptr, DI_NORMAL);
 
-        RECT shadowRc{d.rc.left + 3, d.rc.top + 45, d.rc.right - 1, d.rc.bottom - 1};
+        RECT shadowRc{lx + 3, ly + 45, lx + lw - 1, ly + lh - 1};
         SetTextColor(mem, RGB(0, 0, 0));
-        DrawTextW(mem, d.name.c_str(), -1, &shadowRc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+        DrawTextW(mem, d.name.c_str(), -1, &shadowRc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        RECT txtRc{d.rc.left + 2, d.rc.top + 44, d.rc.right - 2, d.rc.bottom - 2};
+        RECT txtRc{lx + 2, ly + 44, lx + lw - 2, ly + lh - 2};
         SetTextColor(mem, RGB(248, 250, 255));
-        DrawTextW(mem, d.name.c_str(), -1, &txtRc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+        DrawTextW(mem, d.name.c_str(), -1, &txtRc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    BitBlt(hdc, dx, dy, dw, dh, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -1018,7 +1265,7 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps);
-            PaintDesktopHost(hwnd, hdc);
+            PaintDesktopHost(hwnd, hdc, ps.rcPaint);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -1031,15 +1278,33 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             int found = -1;
             for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
-            if (found != g_shell.hoverDeskIdx) { g_shell.hoverDeskIdx = found; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (found != g_shell.hoverDeskIdx) {
+                int prev = g_shell.hoverDeskIdx;
+                g_shell.hoverDeskIdx = found;
+                InvalidateDesktopItem(hwnd, prev);
+                InvalidateDesktopItem(hwnd, found);
+            }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (g_shell.hoverDeskIdx != -1) {
+                int prev = g_shell.hoverDeskIdx;
+                g_shell.hoverDeskIdx = -1;
+                InvalidateDesktopItem(hwnd, prev);
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             int found = -1;
             for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
-            g_shell.selectedDeskIdx = found;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (found != g_shell.selectedDeskIdx) {
+                int prev = g_shell.selectedDeskIdx;
+                g_shell.selectedDeskIdx = found;
+                InvalidateDesktopItem(hwnd, prev);
+                InvalidateDesktopItem(hwnd, found);
+            }
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
@@ -1054,8 +1319,12 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             int found = -1;
             for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
-            g_shell.selectedDeskIdx = found;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (found != g_shell.selectedDeskIdx) {
+                int prev = g_shell.selectedDeskIdx;
+                g_shell.selectedDeskIdx = found;
+                InvalidateDesktopItem(hwnd, prev);
+                InvalidateDesktopItem(hwnd, found);
+            }
 
             POINT scr{}; GetCursorPos(&scr);
             HMENU m = CreatePopupMenu();
@@ -1117,6 +1386,18 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_KEYDOWN:
             if (wp == VK_F5) { LoadWallpaperAndDesktopIcons(); return 0; }
+            if (wp == VK_RETURN && g_shell.selectedDeskIdx >= 0 && static_cast<size_t>(g_shell.selectedDeskIdx) < g_shell.desktopItems.size()) {
+                const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.selectedDeskIdx)];
+                if (d.isDir) OpenExplorerAtPath(d.path); else LaunchPath(d.path);
+                return 0;
+            }
+            if (wp == VK_DELETE && g_shell.selectedDeskIdx >= 0 && static_cast<size_t>(g_shell.selectedDeskIdx) < g_shell.desktopItems.size()) {
+                std::wstring delPath = g_shell.desktopItems[static_cast<size_t>(g_shell.selectedDeskIdx)].path;
+                delPath.push_back(L'\0'); delPath.push_back(L'\0');
+                SHFILEOPSTRUCTW op{}; op.hwnd = hwnd; op.wFunc = FO_DELETE; op.pFrom = delPath.c_str(); op.fFlags = FOF_ALLOWUNDO;
+                if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) LoadWallpaperAndDesktopIcons();
+                return 0;
+            }
             break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1470,7 +1751,7 @@ void RegisterTaskbarAppBar() {
     SetWindowPos(g_shell.hwndBar, HWND_TOPMOST, 0, screenH - TASKBAR_HEIGHT, screenW, TASKBAR_HEIGHT, SWP_SHOWWINDOW);
 }
 
-void UpdateTrayStrings() {
+void UpdateTrayStrings(bool forceAll = true) {
     SYSTEMTIME st{}; GetLocalTime(&st);
     wchar_t tBuf[32]{}, dBuf[32]{};
     swprintf_s(tBuf, L"%02u:%02u", st.wHour, st.wMinute);
@@ -1478,9 +1759,11 @@ void UpdateTrayStrings() {
     g_shell.clockText = tBuf;
     g_shell.dateText = dBuf;
 
-    GetMasterVolume(g_shell.volPercent, g_shell.volMuted);
-    DWORD flags = 0;
-    g_shell.netOnline = (InternetGetConnectedState(&flags, 0) != FALSE);
+    if (forceAll || (g_shell.trayPollTick++ % 5) == 0) {
+        GetMasterVolume(g_shell.volPercent, g_shell.volMuted);
+        DWORD flags = 0;
+        g_shell.netOnline = (InternetGetConnectedState(&flags, 0) != FALSE);
+    }
 }
 
 void UpdateTaskbarTooltips() {
@@ -1547,7 +1830,7 @@ void RebuildTaskbarSlots(bool forceRebuild) {
 
     g_shell.slots.clear();
     int x = 6;
-    const int iconBtnW = 44;
+    const int iconBtnW = 50;
 
     if (g_shell.enableStartMenu) { g_shell.slots.push_back(BarSlot{BarSlotKind::Start, {x, 0, x + iconBtnW, TASKBAR_HEIGHT}, L"Start (Win)"}); x += iconBtnW + 2; }
     if (g_shell.enableQuickSearch) { g_shell.slots.push_back(BarSlot{BarSlotKind::Search, {x, 0, x + iconBtnW, TASKBAR_HEIGHT}, L"Quick Search (Ctrl+Space)"}); x += iconBtnW + 2; }
@@ -1555,8 +1838,8 @@ void RebuildTaskbarSlots(bool forceRebuild) {
     if (g_shell.enableClipBai) { g_shell.slots.push_back(BarSlot{BarSlotKind::Clip, {x, 0, x + iconBtnW, TASKBAR_HEIGHT}, L"ClipBai (Ctrl+Shift+B)"}); x += iconBtnW + 6; }
 
     int trayRightX = w - 14;
-    if (g_shell.enableTrayFlyouts) trayRightX -= 160;
-    int trayAppsW = static_cast<int>(g_shell.trayIcons.size()) * 28 + 8;
+    if (g_shell.enableTrayFlyouts) trayRightX -= 180;
+    int trayAppsW = static_cast<int>(g_shell.trayIcons.size()) * 32 + 8;
     int rightLimit = trayRightX - trayAppsW;
 
     // Merge pinned apps with matching running windows (no duplicate icons)
@@ -1588,13 +1871,13 @@ void RebuildTaskbarSlots(bool forceRebuild) {
     }
 
     // System tray app icons (Discord, Steam, Spotify, etc.)
-    int tx = trayRightX - 28;
+    int tx = trayRightX - 32;
     for (int i = static_cast<int>(g_shell.trayIcons.size()) - 1; i >= 0; --i) {
         if (tx < x + 8) break;
-        g_shell.trayIcons[static_cast<size_t>(i)].rc = {tx, 0, tx + 26, TASKBAR_HEIGHT};
+        g_shell.trayIcons[static_cast<size_t>(i)].rc = {tx, 0, tx + 30, TASKBAR_HEIGHT};
         std::wstring tip = g_shell.trayIcons[static_cast<size_t>(i)].tip.empty() ? L"Tray App" : g_shell.trayIcons[static_cast<size_t>(i)].tip;
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayApp, {tx, 0, tx + 26, TASKBAR_HEIGHT}, tip, L"", nullptr, g_shell.trayIcons[static_cast<size_t>(i)].hIcon, false, false, false, i});
-        tx -= 28;
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayApp, {tx, 0, tx + 30, TASKBAR_HEIGHT}, tip, L"", nullptr, g_shell.trayIcons[static_cast<size_t>(i)].hIcon, false, false, false, i});
+        tx -= 32;
     }
 
     // Show Desktop strip on far right edge (beside calendar/clock)
@@ -1602,9 +1885,9 @@ void RebuildTaskbarSlots(bool forceRebuild) {
 
     // Vector Net, Vol, and Calendar+Clock icons on far right
     if (g_shell.enableTrayFlyouts) {
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayClock, {w - 94, 0, w - 14, TASKBAR_HEIGHT}, g_shell.clockText + L" " + g_shell.dateText});
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayVol, {w - 130, 0, w - 96, TASKBAR_HEIGHT}, g_shell.volMuted ? L"Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%")});
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayNet, {w - 166, 0, w - 132, TASKBAR_HEIGHT}, g_shell.netOnline ? L"Network: Connected" : L"Network: Offline"});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayClock, {w - 102, 0, w - 14, TASKBAR_HEIGHT}, g_shell.clockText + L" " + g_shell.dateText});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayVol, {w - 144, 0, w - 104, TASKBAR_HEIGHT}, g_shell.volMuted ? L"Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%")});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayNet, {w - 186, 0, w - 146, TASKBAR_HEIGHT}, g_shell.netOnline ? L"Network: Connected" : L"Network: Offline"});
     }
 
     UpdateTaskbarTooltips();
@@ -1620,14 +1903,31 @@ void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, 
     path.CloseFigure();
 }
 
+void FreeTaskbarBackBuffer() {
+    if (g_shell.barBufDC) {
+        if (g_shell.barBufOld) SelectObject(g_shell.barBufDC, g_shell.barBufOld);
+        DeleteDC(g_shell.barBufDC);
+        g_shell.barBufDC = nullptr;
+        g_shell.barBufOld = nullptr;
+    }
+    if (g_shell.barBufBmp) { DeleteObject(g_shell.barBufBmp); g_shell.barBufBmp = nullptr; }
+    g_shell.barBufW = g_shell.barBufH = 0;
+}
+
 void PaintTaskbar(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC memDC = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+    if (!g_shell.barBufDC || g_shell.barBufW != w || g_shell.barBufH != h) {
+        FreeTaskbarBackBuffer();
+        g_shell.barBufDC = CreateCompatibleDC(hdc);
+        g_shell.barBufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_shell.barBufOld = SelectObject(g_shell.barBufDC, g_shell.barBufBmp);
+        g_shell.barBufW = w;
+        g_shell.barBufH = h;
+    }
+    HDC memDC = g_shell.barBufDC;
 
     HBRUSH bgBr = CreateSolidBrush(RGB(16, 20, 28));
     FillRect(memDC, &rc, bgBr);
@@ -1652,7 +1952,7 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
             if (hovered || s.isActive) {
                 Gdiplus::GraphicsPath hp;
                 AddRoundedRectPath(hp, static_cast<float>(s.rc.left + 2), 4.0f,
-                    static_cast<float>(s.rc.right - s.rc.left - 4), static_cast<float>(h - 8), 6.0f);
+                    static_cast<float>(s.rc.right - s.rc.left - 4), static_cast<float>(h - 8), 7.0f);
                 Gdiplus::SolidBrush fill(hovered ? Gdiplus::Color(255, 42, 52, 68) : Gdiplus::Color(255, 30, 38, 52));
                 Gdiplus::Pen border(hovered ? Gdiplus::Color(255, 64, 78, 100) : Gdiplus::Color(255, 40, 50, 68), 1.0f);
                 g.FillPath(&fill, &hp);
@@ -1664,99 +1964,96 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
 
             if (s.kind == BarSlotKind::Start) {
                 Gdiplus::SolidBrush wBr(hovered ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 232, 240, 248));
-                float sz = 6.6f, gap = 1.6f;
+                float sz = 8.0f, gap = 2.0f;
                 const float ox[4] = {-sz - gap * 0.5f, gap * 0.5f, -sz - gap * 0.5f, gap * 0.5f};
                 const float oy[4] = {-sz - gap * 0.5f, -sz - gap * 0.5f, gap * 0.5f, gap * 0.5f};
                 for (int q = 0; q < 4; ++q) {
                     Gdiplus::GraphicsPath qp;
-                    AddRoundedRectPath(qp, cx + ox[q], cy + oy[q], sz, sz, 1.4f);
+                    AddRoundedRectPath(qp, cx + ox[q], cy + oy[q], sz, sz, 1.6f);
                     g.FillPath(&wBr, &qp);
                 }
             } else if (s.kind == BarSlotKind::Search) {
-                Gdiplus::Pen p(hovered ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 220, 232, 244), 1.85f);
+                Gdiplus::Pen p(hovered ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 220, 232, 244), 2.1f);
                 p.SetStartCap(Gdiplus::LineCapRound); p.SetEndCap(Gdiplus::LineCapRound);
-                g.DrawEllipse(&p, cx - 6.8f, cy - 6.8f, 10.6f, 10.6f);
-                g.DrawLine(&p, cx + 2.4f, cy + 2.4f, cx + 7.2f, cy + 7.2f);
+                g.DrawEllipse(&p, cx - 8.2f, cy - 8.2f, 12.8f, 12.8f);
+                g.DrawLine(&p, cx + 2.8f, cy + 2.8f, cx + 8.6f, cy + 8.6f);
             } else if (s.kind == BarSlotKind::Files) {
                 Gdiplus::SolidBrush fTab(Gdiplus::Color(255, 224, 174, 52));
                 Gdiplus::SolidBrush fBody(Gdiplus::Color(255, 246, 202, 78));
                 Gdiplus::GraphicsPath tp, bp;
-                AddRoundedRectPath(tp, cx - 8.5f, cy - 6.5f, 7.5f, 4.5f, 1.5f);
-                AddRoundedRectPath(bp, cx - 8.5f, cy - 4.0f, 17.0f, 10.5f, 2.0f);
+                AddRoundedRectPath(tp, cx - 10.5f, cy - 8.0f, 9.0f, 5.2f, 1.8f);
+                AddRoundedRectPath(bp, cx - 10.5f, cy - 4.8f, 21.0f, 13.0f, 2.4f);
                 g.FillPath(&fTab, &tp);
                 g.FillPath(&fBody, &bp);
             } else if (s.kind == BarSlotKind::Clip) {
-                Gdiplus::Pen p(hovered ? Gdiplus::Color(255, 64, 218, 255) : Gdiplus::Color(255, 0, 195, 245), 1.65f);
+                Gdiplus::Pen p(hovered ? Gdiplus::Color(255, 64, 218, 255) : Gdiplus::Color(255, 0, 195, 245), 1.9f);
                 p.SetLineJoin(Gdiplus::LineJoinRound);
                 Gdiplus::GraphicsPath bp, cp;
-                AddRoundedRectPath(bp, cx - 5.8f, cy - 5.2f, 11.6f, 12.2f, 2.0f);
-                AddRoundedRectPath(cp, cx - 2.8f, cy - 7.5f, 5.6f, 3.4f, 1.2f);
+                AddRoundedRectPath(bp, cx - 7.0f, cy - 6.2f, 14.0f, 14.6f, 2.4f);
+                AddRoundedRectPath(cp, cx - 3.4f, cy - 9.0f, 6.8f, 4.0f, 1.4f);
                 g.DrawPath(&p, &bp);
                 g.DrawPath(&p, &cp);
             } else if (s.kind == BarSlotKind::AppIcon && s.hIcon) {
-                DrawIconEx(memDC, static_cast<int>(cx) - 12, static_cast<int>(cy) - 12, s.hIcon, 24, 24, 0, nullptr, DI_NORMAL);
+                DrawIconEx(memDC, static_cast<int>(cx) - 14, static_cast<int>(cy) - 14, s.hIcon, 28, 28, 0, nullptr, DI_NORMAL);
                 if (s.isRunning) {
                     Gdiplus::SolidBrush ind(s.isActive ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 138, 152, 174));
-                    float iw = s.isActive ? 22.0f : 10.0f;
+                    float iw = s.isActive ? 24.0f : 12.0f;
                     Gdiplus::GraphicsPath ip;
-                    AddRoundedRectPath(ip, cx - iw * 0.5f, static_cast<float>(h - 4), iw, 2.8f, 1.4f);
+                    AddRoundedRectPath(ip, cx - iw * 0.5f, static_cast<float>(h - 4), iw, 3.0f, 1.5f);
                     g.FillPath(&ind, &ip);
                 }
             } else if (s.kind == BarSlotKind::TrayApp && s.hIcon) {
-                DrawIconEx(memDC, static_cast<int>(cx) - 8, static_cast<int>(cy) - 8, s.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
+                DrawIconEx(memDC, static_cast<int>(cx) - 10, static_cast<int>(cy) - 10, s.hIcon, 20, 20, 0, nullptr, DI_NORMAL);
             } else if (s.kind == BarSlotKind::TrayNet) {
                 Gdiplus::Color col = g_shell.netOnline ? Gdiplus::Color(255, 224, 236, 248) : Gdiplus::Color(255, 235, 92, 102);
-                Gdiplus::Pen p(col, 1.65f);
+                Gdiplus::Pen p(col, 1.85f);
                 p.SetStartCap(Gdiplus::LineCapRound); p.SetEndCap(Gdiplus::LineCapRound);
                 Gdiplus::GraphicsPath mp;
-                AddRoundedRectPath(mp, cx - 7.0f, cy - 6.0f, 14.0f, 9.2f, 1.8f);
+                AddRoundedRectPath(mp, cx - 8.2f, cy - 7.0f, 16.4f, 10.8f, 2.0f);
                 g.DrawPath(&p, &mp);
-                g.DrawLine(&p, cx, cy + 3.4f, cx, cy + 6.2f);
-                g.DrawLine(&p, cx - 4.0f, cy + 6.2f, cx + 4.0f, cy + 6.2f);
-                if (!g_shell.netOnline) g.DrawLine(&p, cx - 6.0f, cy - 5.5f, cx + 6.0f, cy + 5.5f);
+                g.DrawLine(&p, cx, cy + 4.0f, cx, cy + 7.2f);
+                g.DrawLine(&p, cx - 4.6f, cy + 7.2f, cx + 4.6f, cy + 7.2f);
+                if (!g_shell.netOnline) g.DrawLine(&p, cx - 7.0f, cy - 6.5f, cx + 7.0f, cy + 6.5f);
             } else if (s.kind == BarSlotKind::TrayVol) {
                 Gdiplus::Color col = g_shell.volMuted ? Gdiplus::Color(255, 235, 95, 105) : Gdiplus::Color(255, 224, 236, 248);
                 Gdiplus::SolidBrush sb(col);
                 Gdiplus::PointF spk[6] = {
-                    {cx - 7.5f, cy - 2.6f}, {cx - 4.0f, cy - 2.6f}, {cx + 0.8f, cy - 6.4f},
-                    {cx + 0.8f, cy + 6.4f}, {cx - 4.0f, cy + 2.6f}, {cx - 7.5f, cy + 2.6f}
+                    {cx - 8.8f, cy - 3.2f}, {cx - 4.6f, cy - 3.2f}, {cx + 1.0f, cy - 7.6f},
+                    {cx + 1.0f, cy + 7.6f}, {cx - 4.6f, cy + 3.2f}, {cx - 8.8f, cy + 3.2f}
                 };
                 g.FillPolygon(&sb, spk, 6);
-                Gdiplus::Pen p(col, 1.55f);
+                Gdiplus::Pen p(col, 1.75f);
                 p.SetStartCap(Gdiplus::LineCapRound); p.SetEndCap(Gdiplus::LineCapRound);
                 if (g_shell.volMuted) {
-                    g.DrawLine(&p, cx + 3.5f, cy - 2.8f, cx + 8.5f, cy + 2.8f);
-                    g.DrawLine(&p, cx + 8.5f, cy - 2.8f, cx + 3.5f, cy + 2.8f);
+                    g.DrawLine(&p, cx + 4.0f, cy - 3.4f, cx + 9.8f, cy + 3.4f);
+                    g.DrawLine(&p, cx + 9.8f, cy - 3.4f, cx + 4.0f, cy + 3.4f);
                 } else {
-                    if (g_shell.volPercent > 0) g.DrawArc(&p, cx - 0.5f, cy - 3.6f, 5.8f, 7.2f, -48.0f, 96.0f);
-                    if (g_shell.volPercent > 45) g.DrawArc(&p, cx + 0.5f, cy - 6.4f, 8.2f, 12.8f, -52.0f, 104.0f);
+                    if (g_shell.volPercent > 0) g.DrawArc(&p, cx - 0.5f, cy - 4.4f, 6.8f, 8.8f, -48.0f, 96.0f);
+                    if (g_shell.volPercent > 45) g.DrawArc(&p, cx + 0.6f, cy - 7.6f, 9.6f, 15.2f, -52.0f, 104.0f);
                 }
             } else if (s.kind == BarSlotKind::TrayClock) {
                 float ix = static_cast<float>(s.rc.left + 8);
-                Gdiplus::Pen p(Gdiplus::Color(255, 0, 195, 245), 1.45f);
+                Gdiplus::Pen p(Gdiplus::Color(255, 0, 195, 245), 1.65f);
                 Gdiplus::GraphicsPath cp;
-                AddRoundedRectPath(cp, ix, cy - 6.0f, 12.5f, 12.0f, 2.0f);
+                AddRoundedRectPath(cp, ix, cy - 7.0f, 14.5f, 14.0f, 2.2f);
                 g.DrawPath(&p, &cp);
-                g.DrawLine(&p, ix, cy - 2.2f, ix + 12.5f, cy - 2.2f);
+                g.DrawLine(&p, ix, cy - 2.6f, ix + 14.5f, cy - 2.6f);
 
                 SelectObject(memDC, g_shell.hSmallFont);
                 SetTextColor(memDC, RGB(236, 242, 248));
-                RECT tRc{s.rc.left + 25, 4, s.rc.right - 4, 21};
-                RECT dRc{s.rc.left + 25, 20, s.rc.right - 4, 38};
-                DrawTextW(memDC, g_shell.clockText.c_str(), -1, &tRc, DT_CENTER | DT_SINGLELINE);
+                RECT tRc{s.rc.left + 27, 6, s.rc.right - 4, 24};
+                RECT dRc{s.rc.left + 27, 24, s.rc.right - 4, 42};
+                DrawTextW(memDC, g_shell.clockText.c_str(), -1, &tRc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SetTextColor(memDC, RGB(155, 168, 185));
-                DrawTextW(memDC, g_shell.dateText.c_str(), -1, &dRc, DT_CENTER | DT_SINGLELINE);
+                DrawTextW(memDC, g_shell.dateText.c_str(), -1, &dRc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
             } else if (s.kind == BarSlotKind::ShowDesktop) {
-                Gdiplus::Pen p(hovered ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 62, 74, 94), 1.5f);
-                g.DrawLine(&p, static_cast<float>(s.rc.left), 6.0f, static_cast<float>(s.rc.left), static_cast<float>(h - 6));
+                Gdiplus::Pen p(hovered ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 62, 74, 94), 1.6f);
+                g.DrawLine(&p, static_cast<float>(s.rc.left), 7.0f, static_cast<float>(s.rc.left), static_cast<float>(h - 7));
             }
         }
     }
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDC);
 }
 
 void TogglePopup(HWND popup, int x, int y, int w, int h) {
@@ -2419,6 +2716,9 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SHELLBAI_SNIP:
             StartRegionSnipper();
             return 0;
+        case WM_SHELLBAI_PRINTSCREEN:
+            CaptureFullScreenScreenshot();
+            return 0;
         case WM_SHELLBAI_SHORTCUTS_READY: {
             auto* list = reinterpret_cast<std::vector<AppShortcut>*>(lp);
             g_shell.shortcutsLoading = false;
@@ -2535,7 +2835,8 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_TIMER:
             if (wp == TIMER_CLIP_DEFER_ID) { KillTimer(hwnd, TIMER_CLIP_DEFER_ID); CaptureClipboardText(); }
-            else if (wp == TIMER_REFRESH_ID) { UpdateFullscreenAutoHide(); if (!g_shell.hiddenForFullscreen) { UpdateTrayStrings(); RebuildTaskbarSlots(false); } }
+            else if (wp == TIMER_TOAST_HIDE_ID) { KillTimer(hwnd, TIMER_TOAST_HIDE_ID); if (g_shell.hwndToast) ShowWindow(g_shell.hwndToast, SW_HIDE); }
+            else if (wp == TIMER_REFRESH_ID) { UpdateFullscreenAutoHide(); if (!g_shell.hiddenForFullscreen) { UpdateTrayStrings(false); RebuildTaskbarSlots(false); } }
             return 0;
 
         case WM_HOTKEY:
@@ -2613,6 +2914,8 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY: {
             KillTimer(hwnd, TIMER_REFRESH_ID);
             KillTimer(hwnd, TIMER_CLIP_DEFER_ID);
+            KillTimer(hwnd, TIMER_TOAST_HIDE_ID);
+            FreeTaskbarBackBuffer();
             if (g_shell.hKbHook) { UnhookWindowsHookEx(g_shell.hKbHook); g_shell.hKbHook = nullptr; }
             if (g_shell.clipListenerActive) { RemoveClipboardFormatListener(hwnd); g_shell.clipListenerActive = false; }
             UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
@@ -2632,11 +2935,11 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_shell.hasSavedMinMetrics = false;
             }
             CleanupSnipOverlay();
-            for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartTooltip, g_shell.hwndStartPopup,
+            for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartTooltip, g_shell.hwndToast, g_shell.hwndStartPopup,
                            g_shell.hwndSearchPopup, g_shell.hwndClipPopup, g_shell.hwndVolPopup, g_shell.hwndCalPopup, g_shell.hwndNetPopup}) {
                 if (p && IsWindow(p)) DestroyWindow(p);
             }
-            g_shell.hwndDesktop = g_shell.hwndTrayHost = g_shell.hwndTooltip = g_shell.hwndStartTooltip = nullptr;
+            g_shell.hwndDesktop = g_shell.hwndTrayHost = g_shell.hwndTooltip = g_shell.hwndStartTooltip = g_shell.hwndToast = nullptr;
             g_shell.hwndStartPopup = g_shell.hwndSearchPopup = g_shell.hwndClipPopup = nullptr;
             g_shell.hwndVolPopup = g_shell.hwndCalPopup = g_shell.hwndNetPopup = nullptr;
 
@@ -2649,7 +2952,8 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ClearShortcuts();
             g_shell.shortcutsLoaded = false;
             g_shell.shortcutsLoading = false;
-            g_shell.wallpaperImg.reset();
+            FreeDesktopWallpaperCache();
+            g_shell.cachedWallpaperPath.clear();
             g_shell.slots.clear();
             g_shell.windowIconCache.clear();
             g_shell.lastStateKey.clear();

@@ -758,14 +758,14 @@ void PaintHub(HWND hwnd, HDC hdc) {
     if (g_hub.hAppIcon) DrawIconEx(mem, 16, 10, g_hub.hAppIcon, 24, 24, 0, nullptr, DI_NORMAL);
     SelectObject(mem, g_hub.hTitleFont);
     SetTextColor(mem, pal.text);
-    RECT titleRc{48, 10, 210, 34};
-    DrawTextW(mem, L"ShellBai v" SHELLBAI_VERSION_W, -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT titleRc{48, 10, 196, 34};
+    DrawTextW(mem, L"ShellBai v" SHELLBAI_VERSION_W, -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT pillRc{204, 11, 435, 33};
+    RECT pillRc{202, 11, 444, 33};
     DrawRoundedRect(mem, pillRc, 12, pal.card, pal.cardBorder);
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.accent);
-    DrawTextW(mem, g_hub.shellPillText.c_str(), -1, &pillRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, g_hub.shellPillText.c_str(), -1, &pillRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Top divider
     HPEN divPen = CreatePen(PS_SOLID, 1, pal.cardBorder);
@@ -782,9 +782,9 @@ void PaintHub(HWND hwnd, HDC hdc) {
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.accent);
     RECT h1{28, 64, 268, 84};
-    DrawTextW(mem, L"SHELL & VISUAL MODULES", -1, &h1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"SHELL & VISUAL MODULES", -1, &h1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     RECT h2{406, 64, 636, 84};
-    DrawTextW(mem, L"SERVICES & SYSTEM LIGHTENING", -1, &h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"SERVICES & SYSTEM LIGHTENING", -1, &h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Toggles with custom pill switches
     for (size_t i = 0; i < g_hub.toggles.size(); ++i) {
@@ -801,12 +801,12 @@ void PaintHub(HWND hwnd, HDC hdc) {
         SelectObject(mem, g_hub.hBoldFont);
         SetTextColor(mem, pal.text);
         RECT tr{t.rc.left + 54, t.rc.top + 4, t.rc.right - 6, t.rc.top + 21};
-        DrawTextW(mem, t.title, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(mem, t.title, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(mem, g_hub.hSmallFont);
         SetTextColor(mem, pal.muted);
         RECT sr{t.rc.left + 54, t.rc.top + 21, t.rc.right - 6, t.rc.bottom - 2};
-        DrawTextW(mem, t.subtitle, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(mem, t.subtitle, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     // Live RAM comparison bar (compact card under left column)
@@ -817,7 +817,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.text);
     RECT rl{28, 424, 374, 444};
-    DrawTextW(mem, ramLine, -1, &rl, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(mem, ramLine, -1, &rl, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT track{28, 452, 374, 464};
     DrawRoundedRect(mem, track, 6, pal.barTrack, pal.barTrack);
@@ -827,8 +827,12 @@ void PaintHub(HWND hwnd, HDC hdc) {
 
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.muted);
-    RECT rSub{28, 468, 374, 484};
-    DrawTextW(mem, L"Real-time working set comparison (auto-refreshes every 2s)", -1, &rSub, DT_LEFT | DT_SINGLELINE);
+    RECT rSub{28, 470, 374, 488};
+    DrawTextW(mem, L"Live working set comparison (refreshes every 2s)", -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    RECT rKeys{28, 496, 374, 522};
+    DrawRoundedRect(mem, rKeys, 6, pal.barTrack, pal.cardBorder);
+    SetTextColor(mem, pal.accent);
+    DrawTextW(mem, L"Win+E Files  |  Win+PrtScn Shot  |  Win+Shift+S Snip", -1, &rKeys, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Compact status strip under right column
     RECT stCard{394, 496, 764, 532};
@@ -836,7 +840,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.muted);
     RECT stTxt{406, 500, 754, 528};
-    DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // Action buttons
     for (size_t i = 0; i < g_hub.buttons.size(); ++i) {
@@ -852,7 +856,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
         SelectObject(mem, (b.primary || b.danger) ? g_hub.hBoldFont : (isHeaderBtn ? g_hub.hSmallFont : g_hub.hFont));
         SetTextColor(mem, (b.primary || b.danger) ? RGB(255, 255, 255) : pal.text);
         RECT tr = b.rc;
-        DrawTextW(mem, b.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, b.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     // Outer frameless rounded border
@@ -1092,7 +1096,7 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_TIMER:
-            if (wp == TIMER_RAM_ID) UpdateRamComparison();
+            if (wp == TIMER_RAM_ID && !IsIconic(hwnd)) UpdateRamComparison();
             return 0;
 
         case WM_DESTROY:

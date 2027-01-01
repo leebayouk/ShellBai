@@ -313,40 +313,48 @@ void PaintRegChrome(HWND hwnd, HDC hdc) {
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
     HBRUSH bg = CreateSolidBrush(COL_BG);
-    FillRect(hdc, &rc, bg);
+    FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
-    SetBkMode(hdc, TRANSPARENT);
-    SelectObject(hdc, g_reg.hSmallFont);
+    SetBkMode(mem, TRANSPARENT);
+    SelectObject(mem, g_reg.hSmallFont);
 
     for (size_t i = 0; i < g_reg.buttons.size(); ++i) {
         const auto& b = g_reg.buttons[i];
         bool hov = (static_cast<int>(i) == g_reg.hoverBtn);
         HBRUSH br = CreateSolidBrush(hov ? COL_HOVER : COL_SURFACE);
         HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-        HGDIOBJ ob = SelectObject(hdc, br), op = SelectObject(hdc, pen);
-        RoundRect(hdc, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
-        SelectObject(hdc, ob); SelectObject(hdc, op);
+        HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
+        RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+        SelectObject(mem, ob); SelectObject(mem, op);
         DeleteObject(br); DeleteObject(pen);
-        SetTextColor(hdc, COL_TEXT);
+        SetTextColor(mem, COL_TEXT);
         RECT tr = b.rc;
-        DrawTextW(hdc, b.label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, b.label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    // Dark status bar strip
     RECT stRc{0, h - REG_STATUS_H, w, h};
     HBRUSH stBr = CreateSolidBrush(COL_SURFACE);
-    FillRect(hdc, &stRc, stBr);
+    FillRect(mem, &stRc, stBr);
     DeleteObject(stBr);
     HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-    HGDIOBJ op = SelectObject(hdc, pen);
-    MoveToEx(hdc, 0, h - REG_STATUS_H, nullptr); LineTo(hdc, w, h - REG_STATUS_H);
-    SelectObject(hdc, op); DeleteObject(pen);
+    HGDIOBJ op = SelectObject(mem, pen);
+    MoveToEx(mem, 0, h - REG_STATUS_H, nullptr); LineTo(mem, w, h - REG_STATUS_H);
+    SelectObject(mem, op); DeleteObject(pen);
 
-    SetTextColor(hdc, COL_MUTED);
+    SetTextColor(mem, COL_MUTED);
     RECT stTxt{10, h - REG_STATUS_H, w - 10, h};
-    DrawTextW(hdc, g_reg.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(mem, g_reg.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 
 LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
