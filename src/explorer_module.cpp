@@ -607,9 +607,21 @@ void CopySelectedPathToClipboard() {
     }
 }
 
-HTREEITEM InsertTreeNode(HTREEITEM parent, const std::wstring& label, const std::wstring& path, bool hasDummyChild) {
-    SHFILEINFOW sfi{}; int icon = 0;
-    if (!path.empty() && SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) icon = sfi.iIcon;
+int GetStockSysIconIndex(SHSTOCKICONID siid) {
+    SHSTOCKICONINFO sii{};
+    sii.cbSize = sizeof(sii);
+    if (SUCCEEDED(SHGetStockIconInfo(siid, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &sii))) {
+        return sii.iSysImageIndex;
+    }
+    return 0;
+}
+
+HTREEITEM InsertTreeNode(HTREEITEM parent, const std::wstring& label, const std::wstring& path, bool hasDummyChild, int explicitIcon = -1) {
+    SHFILEINFOW sfi{}; int icon = explicitIcon;
+    if (icon < 0) {
+        if (!path.empty() && SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) icon = sfi.iIcon;
+        else icon = GetStockSysIconIndex(SIID_FOLDER);
+    }
 
     auto* storedPath = new std::wstring(path);
     TVINSERTSTRUCTW tvis{}; tvis.hParent = parent; tvis.hInsertAfter = TVI_LAST;
@@ -661,7 +673,7 @@ void PopulateTreeSubfolders(HTREEITEM hItem, const std::wstring& folderPath) {
 
 void PopulateNavigationTree() {
     TreeView_DeleteAllItems(g_exp.hwndTree);
-    HTREEITEM quickAccess = InsertTreeNode(TVI_ROOT, L"Quick access", L"", false);
+    HTREEITEM quickAccess = InsertTreeNode(TVI_ROOT, L"Quick access", L"", false, GetStockSysIconIndex(SIID_STUFFEDFOLDER));
     const std::pair<const wchar_t*, KNOWNFOLDERID> knownFolders[] = {
         {L"Desktop", FOLDERID_Desktop}, {L"Downloads", FOLDERID_Downloads}, {L"Documents", FOLDERID_Documents},
         {L"Pictures", FOLDERID_Pictures}, {L"Music", FOLDERID_Music}, {L"Videos", FOLDERID_Videos},
@@ -672,7 +684,7 @@ void PopulateNavigationTree() {
     }
     TreeView_Expand(g_exp.hwndTree, quickAccess, TVE_EXPAND);
 
-    HTREEITEM thisPc = InsertTreeNode(TVI_ROOT, L"This PC", L"", false);
+    HTREEITEM thisPc = InsertTreeNode(TVI_ROOT, L"This PC", L"", false, GetStockSysIconIndex(SIID_DESKTOPPC));
     wchar_t drives[512]{};
     DWORD len = GetLogicalDriveStringsW(511, drives);
     for (wchar_t* drv = drives; drv < drives + len && *drv; drv += wcslen(drv) + 1) {

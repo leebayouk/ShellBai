@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.4"
+#define SHELLBAI_VERSION_W L"1.0.5"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -131,3 +131,5 @@ bool HandleShellAccelerator(const MSG& msg);
 bool HandleRegAccelerator(const MSG& msg);
 
 void RunPanicRestore(bool silent);
+void RunRestoreShellVisuals(bool silent);
+void RunRestoreServices(bool silent);

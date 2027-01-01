@@ -116,6 +116,8 @@ enum class ActionId {
     OpenBackups,
     PreviewShell,
     ApplyBtn,
+    RestoreShellBtn,
+    RestoreServicesBtn,
     RestoreBtn
 };
 
@@ -234,17 +236,21 @@ void LayoutHubGeometry() {
     }
 
     g_hub.buttons = {
-        {ActionId::ThemeToggle,  g_hub.darkMode ? L"Light" : L"Dark", {HUB_W - 270, 9, HUB_W - 214, 35}, false, false},
-        {ActionId::UpdateBtn,    g_hub.updateBtnText,                 {HUB_W - 206, 9, HUB_W - 84,  35}, false, false},
-        {ActionId::MinimizeBtn,  L"-",                                {HUB_W - 76,  9, HUB_W - 44,  35}, false, false},
-        {ActionId::CloseBtn,     L"X",                                {HUB_W - 38,  9, HUB_W - 8,   35}, false, false},
+        {ActionId::ThemeToggle,        g_hub.darkMode ? L"Light" : L"Dark", {HUB_W - 270, 9, HUB_W - 214, 35}, false, false},
+        {ActionId::UpdateBtn,          g_hub.updateBtnText,                 {HUB_W - 206, 9, HUB_W - 84,  35}, false, false},
+        {ActionId::MinimizeBtn,        L"-",                                {HUB_W - 76,  9, HUB_W - 44,  35}, false, false},
+        {ActionId::CloseBtn,           L"X",                                {HUB_W - 38,  9, HUB_W - 8,   35}, false, false},
 
-        {ActionId::OpenExplorer, L"ExplorerBai",   {20,  HUB_H - 46, 114, HUB_H - 14}, false, false},
-        {ActionId::OpenReg,      L"RegBai",        {122, HUB_H - 46, 198, HUB_H - 14}, false, false},
-        {ActionId::OpenBackups,  L"Backups",       {206, HUB_H - 46, 286, HUB_H - 14}, false, false},
-        {ActionId::PreviewShell, L"Preview Shell", {376, HUB_H - 46, 492, HUB_H - 14}, false, false},
-        {ActionId::ApplyBtn,     L"Apply Changes", {500, HUB_H - 46, 628, HUB_H - 14}, true,  false},
-        {ActionId::RestoreBtn,   L"Restore Stock", {636, HUB_H - 46, 760, HUB_H - 14}, false, true },
+        // Per-section dedicated Restore buttons in each card header
+        {ActionId::RestoreShellBtn,    L"Restore Shell",    {274, 62, 378, 84}, false, false},
+        {ActionId::RestoreServicesBtn, L"Restore Services", {642, 62, 756, 84}, false, false},
+
+        {ActionId::OpenExplorer,       L"ExplorerBai",   {20,  HUB_H - 46, 114, HUB_H - 14}, false, false},
+        {ActionId::OpenReg,            L"RegBai",        {122, HUB_H - 46, 198, HUB_H - 14}, false, false},
+        {ActionId::OpenBackups,        L"Backups",       {206, HUB_H - 46, 286, HUB_H - 14}, false, false},
+        {ActionId::PreviewShell,       L"Preview Shell", {376, HUB_H - 46, 492, HUB_H - 14}, false, false},
+        {ActionId::ApplyBtn,           L"Apply Changes", {500, HUB_H - 46, 628, HUB_H - 14}, true,  false},
+        {ActionId::RestoreBtn,         L"Restore All",   {636, HUB_H - 46, 760, HUB_H - 14}, false, true },
     };
 }
 
@@ -346,13 +352,31 @@ void TerminateProcessesByName(const wchar_t* exeName) {
     CloseHandle(snap);
 }
 
+const wchar_t* FactoryDefaultStartMode(const wchar_t* svcName) {
+    if (_wcsicmp(svcName, L"WSearch") == 0 || _wcsicmp(svcName, L"DoSvc") == 0) return L"delayed-auto";
+    if (_wcsicmp(svcName, L"SysMain") == 0 || _wcsicmp(svcName, L"DiagTrack") == 0 || _wcsicmp(svcName, L"Spooler") == 0) return L"auto";
+    return L"demand";
+}
+
+bool IsServiceCurrentlyDisabled(const wchar_t* svcName) {
+    std::wstring keyPath = L"SYSTEM\\CurrentControlSet\\Services\\" + std::wstring(svcName);
+    DWORD startVal = 3;
+    return ReadRegDword(HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Start", startVal) && startVal == 4;
+}
+
 void RecordOriginalServiceStart(const wchar_t* svcName) {
     int existing = GetPrivateProfileIntW(L"OriginalStart", svcName, -1, g_hub.svcDefaultsIni.c_str());
     if (existing != -1) return;
     std::wstring keyPath = L"SYSTEM\\CurrentControlSet\\Services\\" + std::wstring(svcName);
-    DWORD startVal = 3;
+    DWORD startVal = 3, delayed = 0;
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Start", startVal)) {
-        WritePrivateProfileStringW(L"OriginalStart", svcName, std::to_wstring(startVal).c_str(), g_hub.svcDefaultsIni.c_str());
+        // Don't lock in "4 (disabled)" as original if it was already disabled; fall back to factory default on restore
+        if (startVal != 4) {
+            WritePrivateProfileStringW(L"OriginalStart", svcName, std::to_wstring(startVal).c_str(), g_hub.svcDefaultsIni.c_str());
+            if (startVal == 2 && ReadRegDword(HKEY_LOCAL_MACHINE, keyPath.c_str(), L"DelayedAutostart", delayed) && delayed != 0) {
+                WritePrivateProfileStringW(L"OriginalDelayed", svcName, L"1", g_hub.svcDefaultsIni.c_str());
+            }
+        }
     }
 }
 
@@ -362,10 +386,16 @@ void ApplyServiceState(const wchar_t* svcName, bool disableIt) {
         RunCommandHidden(L"sc.exe config " + std::wstring(svcName) + L" start= disabled", nullptr, 10000);
         RunCommandHidden(L"sc.exe stop " + std::wstring(svcName), nullptr, 10000);
     } else {
-        int orig = GetPrivateProfileIntW(L"OriginalStart", svcName, 3, g_hub.svcDefaultsIni.c_str());
-        const wchar_t* mode = (orig == 2) ? L"auto" : ((orig == 4) ? L"disabled" : L"demand");
+        int orig = GetPrivateProfileIntW(L"OriginalStart", svcName, -1, g_hub.svcDefaultsIni.c_str());
+        int origDelayed = GetPrivateProfileIntW(L"OriginalDelayed", svcName, 0, g_hub.svcDefaultsIni.c_str());
+        const wchar_t* mode = FactoryDefaultStartMode(svcName);
+        if (orig == 2) mode = origDelayed ? L"delayed-auto" : L"auto";
+        else if (orig == 3) mode = L"demand";
+
         RunCommandHidden(L"sc.exe config " + std::wstring(svcName) + L" start= " + mode, nullptr, 10000);
-        if (orig == 2) RunCommandHidden(L"sc.exe start " + std::wstring(svcName), nullptr, 10000);
+        if (_wcsicmp(mode, L"auto") == 0 || _wcsicmp(mode, L"delayed-auto") == 0) {
+            RunCommandHidden(L"sc.exe start " + std::wstring(svcName), nullptr, 10000);
+        }
     }
 }
 
@@ -517,6 +547,8 @@ void LoadSettingsFromSystemAndIni(bool loadPendingOverrides = false) {
     for (auto& t : g_hub.toggles) {
         if (t.key == ToggleKey::FullShell) {
             t.value = fullActive;
+        } else if (t.serviceName != nullptr) {
+            t.value = IsServiceCurrentlyDisabled(t.serviceName);
         } else {
             int defVal = (t.key == ToggleKey::StartMenu || t.key == ToggleKey::QuickSearch ||
                           t.key == ToggleKey::TrayFlyouts || t.key == ToggleKey::ClipBai) ? 1 : 0;
@@ -700,9 +732,9 @@ void PaintHub(HWND hwnd, HDC hdc) {
 
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.accent);
-    RECT h1{28, 64, 370, 84};
+    RECT h1{28, 64, 268, 84};
     DrawTextW(mem, L"SHELL & VISUAL MODULES", -1, &h1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT h2{406, 64, 750, 84};
+    RECT h2{406, 64, 636, 84};
     DrawTextW(mem, L"SERVICES & SYSTEM LIGHTENING", -1, &h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Toggles with custom pill switches
@@ -767,7 +799,8 @@ void PaintHub(HWND hwnd, HDC hdc) {
         COLORREF borderCol = (b.primary || b.danger) ? fillCol : pal.cardBorder;
         DrawRoundedRect(mem, b.rc, 8, fillCol, borderCol);
 
-        SelectObject(mem, (b.primary || b.danger) ? g_hub.hBoldFont : g_hub.hFont);
+        bool isHeaderBtn = (b.id == ActionId::RestoreShellBtn || b.id == ActionId::RestoreServicesBtn);
+        SelectObject(mem, (b.primary || b.danger) ? g_hub.hBoldFont : (isHeaderBtn ? g_hub.hSmallFont : g_hub.hFont));
         SetTextColor(mem, (b.primary || b.danger) ? RGB(255, 255, 255) : pal.text);
         RECT tr = b.rc;
         DrawTextW(mem, b.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -810,9 +843,36 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
         case ActionId::ApplyBtn:
             ApplyToggles();
             break;
+        case ActionId::RestoreShellBtn:
+            if (!IsProcessElevated()) {
+                if (MessageBoxW(hwnd, L"Restoring Shell & Visual Modules (explorer.exe + Win10 visuals) requires Administrator rights.\nRelaunch as Administrator and restore Shell & Visuals now?", L"Restore Shell & Visuals", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                    CloseShellTaskbar();
+                    ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--restore-shell", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                    DestroyWindow(hwnd);
+                }
+            } else {
+                RunRestoreShellVisuals(false);
+                LoadSettingsFromSystemAndIni(false);
+                UpdateRamComparison();
+                SetStatus(L"Shell & Visual Modules restored (your service settings were kept).");
+            }
+            break;
+        case ActionId::RestoreServicesBtn:
+            if (!IsProcessElevated()) {
+                if (MessageBoxW(hwnd, L"Restoring Windows Services & System Lightening requires Administrator rights.\nRelaunch as Administrator and restore Services now?", L"Restore Services", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                    ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--restore-services", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                    if (!IsShellTaskbarOpen()) DestroyWindow(hwnd);
+                }
+            } else {
+                RunRestoreServices(false);
+                LoadSettingsFromSystemAndIni(false);
+                UpdateRamComparison();
+                SetStatus(L"All Windows Services & System Lightening restored to stock defaults.");
+            }
+            break;
         case ActionId::RestoreBtn:
             if (!IsProcessElevated()) {
-                if (MessageBoxW(hwnd, L"Restoring stock Windows services and shell requires Administrator rights.\nRelaunch as Administrator and restore now?", L"Restore Stock", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                if (MessageBoxW(hwnd, L"Restoring ALL stock Windows settings (Shell, Visuals, and Services) requires Administrator rights.\nRelaunch as Administrator and restore all now?", L"Restore All Stock", MB_ICONQUESTION | MB_YESNO) == IDYES) {
                     CloseShellTaskbar();
                     ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--panic", GetExeDirectory().c_str(), SW_SHOWNORMAL);
                     DestroyWindow(hwnd);
@@ -821,7 +881,7 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
                 RunPanicRestore(false);
                 LoadSettingsFromSystemAndIni(false);
                 UpdateRamComparison();
-                SetStatus(L"Stock Windows Explorer, visuals, and services restored.");
+                SetStatus(L"All stock Windows Explorer, visuals, and services restored.");
             }
             break;
         case ActionId::UpdateBtn:
@@ -1002,13 +1062,13 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-void RunPanicRestore(bool silent) {
+void RunRestoreShellVisuals(bool silent) {
     InitHubPaths();
     InitToggleDefinitions();
     if (!silent) {
         int ans = MessageBoxW(g_hub.hwnd,
-            L"Restore stock Windows Explorer (HKCU + IniFileMapping), visual effects, and all modified services?",
-            L"Restore Stock Windows", MB_ICONQUESTION | MB_YESNO);
+            L"Restore stock Windows Explorer shell (HKCU + IniFileMapping) and Windows visual effects?\n(Your Services & System Lightening toggles will remain untouched.)",
+            L"Restore Shell & Visual Modules", MB_ICONQUESTION | MB_YESNO);
         if (ans != IDYES) return;
     }
 
@@ -1018,30 +1078,22 @@ void RunPanicRestore(bool silent) {
     WriteDwordValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"AutoRestartShell", 1);
     WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell", L"explorer.exe");
 
-    for (const auto& t : g_hub.toggles) {
-        if (t.serviceName) {
-            ApplyServiceState(t.serviceName, false);
-            WritePrivateProfileStringW(t.iniSection, t.iniName, L"0", g_hub.iniPath.c_str());
-        }
-    }
-    ApplyManualFirstOptionalServices(false);
     ApplyVisualBestPerformance(false);
-    ApplyTiWorkerManualMode(false);
 
     WritePrivateProfileStringW(L"Modules", L"FullShell", L"0", g_hub.iniPath.c_str());
     WritePrivateProfileStringW(L"Modules", L"VisualBestPerf", L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"TiWorkerManual", L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"ManualOptSvcs", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"StartMenu", L"1", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"QuickSearch", L"1", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"TrayFlyouts", L"1", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"ClipBai", L"1", g_hub.iniPath.c_str());
     ClearPendingSelections();
 
-    // Shut down any running ShellBai taskbar/desktop in this or another instance BEFORE restarting explorer.exe
     CloseShellTaskbar();
     if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
         PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
         Sleep(250);
     }
 
-    // Ensure stock explorer.exe is running and its taskbar is visible
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
         ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
         for (int i = 0; i < 20; ++i) {
@@ -1054,6 +1106,43 @@ void RunPanicRestore(bool silent) {
     } else if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
         ShowWindow(tray, SW_SHOW);
     }
+}
+
+void RunRestoreServices(bool silent) {
+    InitHubPaths();
+    InitToggleDefinitions();
+    if (!silent) {
+        int ans = MessageBoxW(g_hub.hwnd,
+            L"Restore all managed Windows services (WSearch, SysMain, DiagTrack, DoSvc, MapsBroker, Spooler, TrustedInstaller, and Optional Services) to their stock startup types?\n(Your Shell & Visual Modules will remain untouched.)",
+            L"Restore Services & System Lightening", MB_ICONQUESTION | MB_YESNO);
+        if (ans != IDYES) return;
+    }
+
+    for (const auto& t : g_hub.toggles) {
+        if (t.serviceName) {
+            ApplyServiceState(t.serviceName, false);
+            WritePrivateProfileStringW(t.iniSection, t.iniName, L"0", g_hub.iniPath.c_str());
+        }
+    }
+    ApplyManualFirstOptionalServices(false);
+    ApplyTiWorkerManualMode(false);
+
+    WritePrivateProfileStringW(L"Modules", L"TiWorkerManual", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"ManualOptSvcs", L"0", g_hub.iniPath.c_str());
+    ClearPendingSelections();
+}
+
+void RunPanicRestore(bool silent) {
+    InitHubPaths();
+    InitToggleDefinitions();
+    if (!silent) {
+        int ans = MessageBoxW(g_hub.hwnd,
+            L"Restore ALL stock Windows settings (Shell, Visual Effects, and all modified Services)?",
+            L"Restore All Stock Windows", MB_ICONQUESTION | MB_YESNO);
+        if (ans != IDYES) return;
+    }
+    RunRestoreServices(true);
+    RunRestoreShellVisuals(true);
 }
 
 bool IsHubWindowOpen() {

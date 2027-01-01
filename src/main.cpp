@@ -26,6 +26,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
+    if (cmd.find(L"--restore-shell") != std::wstring::npos) {
+        if (!IsProcessElevated()) {
+            ShellExecuteW(nullptr, L"runas", GetExePath().c_str(), L"--restore-shell", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+            return 0;
+        }
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        RunRestoreShellVisuals(true);
+        CoUninitialize();
+        return 0;
+    }
+
+    if (cmd.find(L"--restore-services") != std::wstring::npos) {
+        if (!IsProcessElevated()) {
+            ShellExecuteW(nullptr, L"runas", GetExePath().c_str(), L"--restore-services", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+            return 0;
+        }
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        RunRestoreServices(true);
+        CoUninitialize();
+        return 0;
+    }
+
     bool applyPending = (cmd.find(L"--apply-pending") != std::wstring::npos);
 
     ShellBaiIpcCmd desiredCmd = IPC_OPEN_HUB;
