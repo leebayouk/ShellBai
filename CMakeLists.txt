@@ -21,6 +21,7 @@ function(configure_win32_target target_name manifest_file)
             $<$<CONFIG:Release>:/O2 /Os /GL /Gy>
         )
         target_link_options(${target_name} PRIVATE
+            /MANIFESTUAC:NO
             $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
         )
     endif()

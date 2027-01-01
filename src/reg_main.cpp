@@ -415,8 +415,8 @@ static LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         GetExitCodeProcess(pi.hProcess, &code);
                         CloseHandle(pi.hThread);
                         CloseHandle(pi.hProcess);
-                        std::wstring msg = (code == 0) ? (L"Exported to: " + outFile) : L"Export failed.";
-                        SendMessageW(g_reg.hwndStatus, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(msg.c_str()));
+                        std::wstring statusMsg = (code == 0) ? (L"Exported to: " + outFile) : L"Export failed.";
+                        SendMessageW(g_reg.hwndStatus, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(statusMsg.c_str()));
                     }
                     return 0;
                 }
