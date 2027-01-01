@@ -21,19 +21,18 @@ jobs:
       - name: Configure CMake (x64)
         run: cmake -B build -A x64
 
-      - name: Build Release Binaries
+      - name: Build Release Binary
         run: cmake --build build --config Release --parallel
 
-      - name: Package Release Bundle
+      - name: Package Release Assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item build/Release/ShellBaiHub.exe dist/
-          Copy-Item build/Release/ShellBai.exe dist/
-          Copy-Item build/Release/ExplorerBai.exe dist/
-          Copy-Item build/Release/RegBai.exe dist/
-          Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath ShellBai-x64.zip -Force
+          Copy-Item build/Release/ShellBai.exe dist/ShellBai.exe
+          Copy-Item README.md dist/README.md
+          $hash = (Get-FileHash dist/ShellBai.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ShellBai.exe" | Set-Content -Encoding ascii dist/ShellBai.exe.sha256
+          Compress-Archive -Path dist/ShellBai.exe, dist/README.md -DestinationPath ShellBai-x64.zip -Force
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v7
@@ -48,8 +47,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             ShellBai-x64.zip
-            dist/ShellBaiHub.exe
             dist/ShellBai.exe
-            dist/ExplorerBai.exe
-            dist/RegBai.exe
+            dist/ShellBai.exe.sha256
           generate_release_notes: true

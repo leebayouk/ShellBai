@@ -1,16 +1,15 @@
-# ShellBai v1.0.0
+# ShellBai v1.0.1
 
-A lightweight, native Win32 C++20 Windows 10 shell replacement and utility suite built for low RAM and minimal background resource usage, with a frameless Control Hub, live layout preview, real RAM comparison, reversible service toggles, and multi-layer failsafe recovery.
+A single-executable, single-process native Win32 C++20 Windows 10 shell replacement and utility suite built for minimal RAM and background overhead, with an integrated GitHub Releases auto-updater.
 
-## Included Modules
-- **`ShellBaiHub.exe`** (Admin, Frameless Compact UI): Control Hub with ON/OFF shell & service toggles (`WSearch`, `SysMain`, `DiagTrack`, `DoSvc`, `MapsBroker`, `Spooler`, `TrustedInstaller` Manual, DWM Low-Overhead), dynamic Live Layout Preview, real-time Working Set RAM comparison, automatic registry + System Restore Point snapshots, One-Click Restore Stock Windows, Desktop emergency script, and `--panic` CLI recovery.
-- **`ShellBai.exe`**: Clean semi-transparent Windows 10 taskbar-only shell (`HKCU` per-user `Winlogon\Shell` by default) with Win32 Start Menu, Quick Search (`Ctrl+Space`), Volume / Clock-Calendar / Network flyouts, right-click taskbar menu, and **ClipBai** Clipboard History (`Ctrl+Shift+B`).
-- **`ExplorerBai.exe`**: Classic Windows 10 File Explorer with virtual ListView (`LVS_OWNERDATA`), lightweight multi-tab bar (`Ctrl+T` / `Ctrl+W`), path autocomplete, Shell Cut/Copy/Paste, drag-and-drop copy, Open Terminal Here, on-demand Folder Size, and working-set trimming.
-- **`RegBai.exe`** (Admin): Lightweight native Win32 Registry Editor with lazy key loading, value editing, key/value creation and deletion, `F5` refresh, and `.reg` export.
+## All-In-One Single Process (`ShellBai.exe`)
+- **Frameless Control Hub (`ShellBai.exe`):** Compact rounded frameless Hub with ON/OFF module & background service toggles (`WSearch`, `SysMain`, `DiagTrack`, `DoSvc`, `MapsBroker`, `Spooler`, `TrustedInstaller` Manual, DWM Low-Overhead), dynamic Live Layout Preview, live Working Set RAM comparison, automatic registry + System Restore Point snapshots, and built-in GitHub auto-updater.
+- **Clean Semi-Transparent Taskbar Shell (`ShellBai.exe --shell`):** Per-user (`HKCU`) Windows 10 taskbar-only shell with Win32 Start Menu (`Ctrl+Shift+Space`), Quick Search (`Ctrl+Space`), Volume / Clock-Calendar / Network flyouts, right-click taskbar menu, and **ClipBai** Clipboard History (`Ctrl+Shift+B`).
+- **ExplorerBai (`ShellBai.exe --explorer`):** Classic Windows 10 File Explorer inside the same process with virtual ListView (`LVS_OWNERDATA`), multi-tab bar (`Ctrl+T` / `Ctrl+W`), path autocomplete, Shell Cut/Copy/Paste, drag-and-drop copy, Open Terminal Here, and on-demand Folder Size.
+- **RegBai (`ShellBai.exe --reg`):** Lightweight Win32 Registry Editor inside the same process with lazy subkey loading, value editing/creation/deletion, `F5` refresh, and `.reg` export.
+- **Auto-Updater:** Checks GitHub Releases via WinHTTP, verifies SHA-256 via Windows CNG (`bcrypt`), and self-updates cleanly.
 
 ## Safety & Recovery
-1. Full Shell Replacement defaults to **Current User (`HKCU`)** so other accounts remain untouched.
-2. Before modifying any toggle or service, `ShellBaiHub.exe` records original Windows service startup types and exports registry snapshots to `%ProgramData%\ShellBai\Backups\`.
-3. If anything goes wrong during testing, press `Ctrl+Shift+Esc` -> File -> Run new task -> run either:
-   - `%USERPROFILE%\Desktop\Emergency_Restore_Windows.bat`, or
-   - `ShellBaiHub.exe --panic`
+1. Full Shell Replacement writes only to `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` by default.
+2. Enabling Full Shell automatically writes `Emergency_Restore_Windows.bat` to your Desktop.
+3. Emergency CLI recovery from Task Manager (`Ctrl+Shift+Esc` -> Run new task): `ShellBai.exe --panic`.

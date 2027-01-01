@@ -1,0 +1,74 @@
+#include "app_common.hpp"
+
+#include <commctrl.h>
+#include <objbase.h>
+#include <cwchar>
+
+void RequestQuitIfNoWindows() {
+    if (!IsHubWindowOpen() && !IsShellTaskbarOpen() && !IsExplorerWindowOpen() && !IsRegWindowOpen()) {
+        PostQuitMessage(0);
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
+    std::wstring cmd = lpCmdLine ? lpCmdLine : L"";
+
+    if (cmd.find(L"--panic") != std::wstring::npos) {
+        if (!IsProcessElevated()) {
+            ShellExecuteW(nullptr, L"runas", GetExePath().c_str(), L"--panic", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+            return 0;
+        }
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        RunPanicRestore(true);
+        CoUninitialize();
+        return 0;
+    }
+
+    ShellBaiIpcCmd desiredCmd = IPC_OPEN_HUB;
+    if (cmd.find(L"--shell") != std::wstring::npos) desiredCmd = IPC_OPEN_SHELL;
+    else if (cmd.find(L"--explorer") != std::wstring::npos) desiredCmd = IPC_OPEN_EXPLORER;
+    else if (cmd.find(L"--reg") != std::wstring::npos) desiredCmd = IPC_OPEN_REG;
+
+    // Single-instance check (elevated Hub is allowed to open its own admin instance if needed)
+    HANDLE hMutex = nullptr;
+    if (!IsProcessElevated()) {
+        hMutex = CreateMutexW(nullptr, TRUE, L"Local\\ShellBaiSingleProcessMutex");
+        if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"ShellBaiTaskbar", nullptr);
+            if (!existing) existing = FindWindowW(L"ShellBaiHubWindow", nullptr);
+            if (existing) {
+                PostMessageW(existing, WM_SHELLBAI_IPC, desiredCmd, 0);
+            }
+            CloseHandle(hMutex);
+            return 0;
+        }
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    INITCOMMONCONTROLSEX icc{
+        sizeof(icc),
+        ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_DATE_CLASSES | ICC_STANDARD_CLASSES
+    };
+    InitCommonControlsEx(&icc);
+
+    switch (desiredCmd) {
+        case IPC_OPEN_SHELL: OpenShellTaskbar(); break;
+        case IPC_OPEN_EXPLORER: OpenExplorerWindow(); break;
+        case IPC_OPEN_REG: OpenRegWindow(); break;
+        case IPC_OPEN_HUB:
+        default: OpenHubWindow(); break;
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (HandleShellAccelerator(msg)) continue;
+        if (HandleExplorerAccelerator(msg)) continue;
+        if (HandleRegAccelerator(msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    CoUninitialize();
+    if (hMutex) CloseHandle(hMutex);
+    return static_cast<int>(msg.wParam);
+}
