@@ -242,6 +242,21 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
         if (!out.good()) { outError = L"Disk write error while saving update."; return false; }
     }
 
+    // Atomic Windows rename-aside: Windows allows renaming a running .exe even while locked,
+    // then immediately moving the verified .new binary into place before exiting.
+    fs::path backupExe = currentExe;
+    backupExe += L".old";
+    DeleteFileW(backupExe.c_str());
+    bool swappedInPlace = false;
+    if (MoveFileExW(currentExe.c_str(), backupExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(stagedExe.c_str(), currentExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            swappedInPlace = true;
+        } else {
+            // Roll back immediately if moving stagedExe into place failed
+            MoveFileExW(backupExe.c_str(), currentExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+
     wchar_t tempDir[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tempDir);
     fs::path scriptPath = fs::path(tempDir) / L"shellbai_self_update.cmd";
@@ -251,31 +266,36 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
         if (!bat.is_open()) { outError = L"Cannot create temporary updater script."; return false; }
         std::string exeUtf8 = currentExe.string();
         std::string stagedUtf8 = stagedExe.string();
+        std::string backupUtf8 = backupExe.string();
         std::string exeName = currentExe.filename().string();
         std::string launchArgs;
         if (relaunchShellMode) launchArgs += " --shell";
         if (relaunchHub) launchArgs += " --hub";
         launchArgs += " --updated";
+
         bat << "@echo off\n"
             << "set /a tries=0\n"
             << ":waitloop\n"
             << "set /a tries+=1\n"
             << "tasklist /FI \"IMAGENAME eq " << exeName << "\" 2>NUL | find /I \"" << exeName << "\" >NUL\n"
             << "if not errorlevel 1 (\n"
-            << "  if %tries% GEQ 4 (\n"
+            << "  if %tries% GEQ 3 (\n"
             << "    taskkill /F /IM \"" << exeName << "\" >NUL 2>&1\n"
             << "  )\n"
             << "  ping 127.0.0.1 -n 2 >NUL\n"
             << "  if %tries% LSS 12 goto waitloop\n"
-            << ")\n"
-            << "set /a movetries=0\n"
-            << ":moveloop\n"
-            << "set /a movetries+=1\n"
-            << "move /Y \"" << stagedUtf8 << "\" \"" << exeUtf8 << "\" >NUL 2>&1\n"
-            << "if errorlevel 1 (\n"
-            << "  ping 127.0.0.1 -n 2 >NUL\n"
-            << "  if %movetries% LSS 8 goto moveloop\n"
-            << ")\n"
+            << ")\n";
+        if (!swappedInPlace) {
+            bat << "set /a movetries=0\n"
+                << ":moveloop\n"
+                << "set /a movetries+=1\n"
+                << "move /Y \"" << stagedUtf8 << "\" \"" << exeUtf8 << "\" >NUL 2>&1\n"
+                << "if errorlevel 1 (\n"
+                << "  ping 127.0.0.1 -n 2 >NUL\n"
+                << "  if %movetries% LSS 10 goto moveloop\n"
+                << ")\n";
+        }
+        bat << "del /F /Q \"" << backupUtf8 << "\" >NUL 2>&1\n"
             << "start \"\" \"" << exeUtf8 << "\"" << launchArgs << "\n"
             << "del \"%~f0\"\n";
     }
