@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cwctype>
 #include <filesystem>
 #include <memory>
@@ -70,6 +72,13 @@ enum ShellControlId : int {
     IDM_TOGGLE_BTN_SEARCH,
     IDM_TOGGLE_BTN_FILES,
     IDM_TOGGLE_BTN_CLIP,
+    IDM_START_CMD = 6151,
+    IDM_START_CMD_ADMIN,
+    IDM_START_PS,
+    IDM_START_PS_ADMIN,
+    IDM_START_LOCK,
+    IDM_START_RESTART,
+    IDM_START_SHUTDOWN,
 
     IDM_DESK_OPEN = 6201,
     IDM_DESK_REFRESH,
@@ -78,6 +87,7 @@ enum ShellControlId : int {
     IDM_DESK_SIZE_SMALL,
     IDM_DESK_SIZE_MEDIUM,
     IDM_DESK_SIZE_LARGE,
+    IDM_DESK_RESET_LAYOUT,
     IDM_DESK_DISPLAY,
     IDM_DESK_PERSONALIZE,
     IDM_DESK_HUB,
@@ -178,6 +188,8 @@ struct DesktopEntry {
     bool isDir = false;
     HICON hIcon = nullptr;
     RECT rc{};
+    int gridCol = 0;
+    int gridRow = 0;
 };
 
 struct ClipEntry {
@@ -231,6 +243,14 @@ struct ShellState {
     int selectedDeskIdx = -1;
     int hoverDeskIdx = -1;
     int deskIconSizeMode = 1; // 0=Small(24), 1=Medium(32), 2=Large(48)
+    bool deskMouseDown = false;
+    bool deskDragging = false;
+    int deskDragIdx = -1;
+    POINT deskDragStart{};
+    POINT deskDragCur{};
+    POINT deskDragOffset{};
+    RECT deskGhostPrevRc{};
+    bool deskHasGhostPrev = false;
 
     bool appBarRegistered = false;
     bool hidStockTaskbar = false;
@@ -243,6 +263,11 @@ struct ShellState {
 
     int hoverIndex = -1;
     int contextSlotIdx = -1;
+    bool barMouseDown = false;
+    bool barDragging = false;
+    int barDragSlotIdx = -1;
+    int barDragStartX = 0;
+    int barDragCurX = 0;
     HWND prevForegroundHwnd = nullptr;
 
     // Start menu state
@@ -295,6 +320,9 @@ struct ShellState {
     std::vector<size_t> searchResults;
     std::vector<ClipEntry> clips;
     std::unordered_map<HWND, HICON> windowIconCache;
+    std::unordered_map<HWND, bool> windowIconOwned;
+    std::unordered_map<HICON, std::unique_ptr<Gdiplus::Bitmap>> crispIconCache;
+    std::vector<HWND> runningWinOrder;
 };
 
 ShellState g_shell;
@@ -455,37 +483,167 @@ void LaunchControlApplet(const std::wstring& cplArgs) {
     }
 }
 
+int GetIconPixelWidth(HICON hIcon) {
+    if (!hIcon) return 0;
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) return 0;
+    int w = 0;
+    BITMAP bm{};
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) w = bm.bmWidth;
+    else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) w = bm.bmWidth;
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return w;
+}
+
+HICON ExtractHighResIconForPath(const std::wstring& pathStr) {
+    if (pathStr.empty()) return nullptr;
+    SHFILEINFOW sfi{};
+    HICON ic = nullptr;
+    if (SHGetFileInfoW(pathStr.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
+        IImageList* pImgList = nullptr;
+        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&pImgList))) && pImgList) {
+            pImgList->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &ic);
+            pImgList->Release();
+        }
+    }
+    if (!ic && SHGetFileInfoW(pathStr.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
+        ic = sfi.hIcon;
+    }
+    return ic;
+}
+
+std::unique_ptr<Gdiplus::Bitmap> CreateCrispScaledBitmapFromIcon(HICON hIcon, int targetPx) {
+    if (!hIcon || targetPx <= 0) return nullptr;
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) return nullptr;
+
+    BITMAP bm{};
+    bool hasColor = (ii.hbmColor != nullptr && GetObjectW(ii.hbmColor, sizeof(bm), &bm) != 0);
+    if (!hasColor) {
+        if (!ii.hbmMask || !GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            return nullptr;
+        }
+    }
+
+    int sw = bm.bmWidth;
+    int sh = hasColor ? bm.bmHeight : (bm.bmHeight / 2);
+    if (sw <= 0 || sh <= 0) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return nullptr;
+    }
+
+    std::vector<uint32_t> pixels(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0);
+    HDC screenDC = GetDC(nullptr);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = sw;
+    bi.bmiHeader.biHeight = -sh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    bool gotBits = false;
+    if (hasColor) {
+        gotBits = (GetDIBits(screenDC, ii.hbmColor, 0, static_cast<UINT>(sh), pixels.data(), &bi, DIB_RGB_COLORS) != 0);
+        if (gotBits) {
+            bool anyAlpha = false;
+            for (uint32_t px : pixels) {
+                if ((px & 0xFF000000U) != 0) { anyAlpha = true; break; }
+            }
+            if (!anyAlpha && ii.hbmMask) {
+                std::vector<uint32_t> mask(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0);
+                if (GetDIBits(screenDC, ii.hbmMask, 0, static_cast<UINT>(sh), mask.data(), &bi, DIB_RGB_COLORS) != 0) {
+                    for (size_t i = 0; i < pixels.size(); ++i) {
+                        pixels[i] = ((mask[i] & 0x00FFFFFFU) == 0) ? (pixels[i] | 0xFF000000U) : 0x00000000U;
+                    }
+                }
+            }
+        }
+    }
+    ReleaseDC(nullptr, screenDC);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+
+    if (!gotBits) return nullptr;
+
+    Gdiplus::Bitmap srcBmp(sw, sh, PixelFormat32bppARGB);
+    Gdiplus::Rect lockRc(0, 0, sw, sh);
+    Gdiplus::BitmapData bd{};
+    if (srcBmp.LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+        for (int y = 0; y < sh; ++y) {
+            memcpy(static_cast<BYTE*>(bd.Scan0) + y * bd.Stride, &pixels[static_cast<size_t>(y) * static_cast<size_t>(sw)], static_cast<size_t>(sw) * 4);
+        }
+        srcBmp.UnlockBits(&bd);
+    }
+
+    auto scaled = std::make_unique<Gdiplus::Bitmap>(targetPx, targetPx, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(scaled.get());
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        g.DrawImage(&srcBmp, 0, 0, targetPx, targetPx);
+    }
+    return scaled;
+}
+
+Gdiplus::Bitmap* GetCachedCrispIcon(HICON hIcon, int targetPx) {
+    if (!hIcon) return nullptr;
+    auto it = g_shell.crispIconCache.find(hIcon);
+    if (it != g_shell.crispIconCache.end()) return it->second.get();
+    if (g_shell.crispIconCache.size() > 160) g_shell.crispIconCache.clear();
+    auto bmp = CreateCrispScaledBitmapFromIcon(hIcon, targetPx);
+    Gdiplus::Bitmap* raw = bmp.get();
+    if (bmp) g_shell.crispIconCache.emplace(hIcon, std::move(bmp));
+    return raw;
+}
+
 HICON ExtractIconForWindow(HWND hwnd) {
     auto it = g_shell.windowIconCache.find(hwnd);
     if (it != g_shell.windowIconCache.end() && it->second) return it->second;
 
     HICON hIcon = nullptr;
+    bool owns = false;
     DWORD_PTR res = 0;
     if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
+        HICON cand = reinterpret_cast<HICON>(res);
+        if (GetIconPixelWidth(cand) >= 32) hIcon = cand;
+    }
+    if (!hIcon) {
+        HICON clsIc = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
+        if (clsIc && GetIconPixelWidth(clsIc) >= 32) hIcon = clsIc;
+    }
+    if (!hIcon) {
+        std::wstring exe = GetWindowProcessExePath(hwnd);
+        if (!exe.empty()) {
+            hIcon = ExtractHighResIconForPath(exe);
+            if (hIcon) owns = true;
+        }
+    }
+    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
         hIcon = reinterpret_cast<HICON>(res);
     }
     if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
         hIcon = reinterpret_cast<HICON>(res);
     }
-    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 45, &res) && res) {
-        hIcon = reinterpret_cast<HICON>(res);
-    }
-    if (!hIcon) hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
     if (!hIcon) hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
-    if (!hIcon) {
-        std::wstring exe = GetWindowProcessExePath(hwnd);
-        if (!exe.empty()) {
-            SHFILEINFOW sfi{};
-            if (SHGetFileInfoW(exe.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) hIcon = sfi.hIcon;
-        }
-    }
     if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     g_shell.windowIconCache[hwnd] = hIcon;
+    g_shell.windowIconOwned[hwnd] = owns;
     return hIcon;
 }
 
 void ClearPinnedApps() {
-    for (auto& p : g_shell.pinnedApps) if (p.hIcon) DestroyIcon(p.hIcon);
+    for (auto& p : g_shell.pinnedApps) {
+        if (p.hIcon) { g_shell.crispIconCache.erase(p.hIcon); DestroyIcon(p.hIcon); }
+    }
     g_shell.pinnedApps.clear();
 }
 
@@ -505,9 +663,7 @@ void AddPinnedItemFromPath(const std::wstring& pathStr) {
     for (const auto& existing : g_shell.pinnedApps) {
         if (_wcsicmp(existing.path.c_str(), pathStr.c_str()) == 0 || existing.exeLower == base) return;
     }
-    SHFILEINFOW sfi{};
-    HICON ic = nullptr;
-    if (SHGetFileInfoW(pathStr.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) ic = sfi.hIcon;
+    HICON ic = ExtractHighResIconForPath(pathStr);
     g_shell.pinnedApps.push_back(PinnedItem{fs::path(pathStr).stem().wstring(), base, pathStr, ic});
 }
 
@@ -667,16 +823,59 @@ void LoadWallpaperAndDesktopIcons() {
         return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
     });
 
+    int screenW = GetSystemMetrics(SM_CXSCREEN) - 24;
     int screenH = GetSystemMetrics(SM_CYSCREEN) - TASKBAR_HEIGHT - 16;
     int cellW = (g_shell.deskIconSizeMode == 0) ? 74 : ((g_shell.deskIconSizeMode == 2) ? 108 : 88);
     int cellH = (g_shell.deskIconSizeMode == 0) ? 74 : ((g_shell.deskIconSizeMode == 2) ? 106 : 88);
-    int col = 0, row = 0;
+    int maxCols = std::max<int>(1, screenW / cellW);
     int maxRows = std::max<int>(1, screenH / cellH);
-    for (auto& d : g_shell.desktopItems) {
-        int x = 14 + col * cellW;
-        int y = 14 + row * cellH;
+
+    std::vector<bool> occupied(static_cast<size_t>(maxCols) * static_cast<size_t>(maxRows), false);
+    std::vector<bool> placed(g_shell.desktopItems.size(), false);
+
+    for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) {
+        auto& d = g_shell.desktopItems[i];
+        std::wstring key = fs::path(d.path).filename().wstring();
+        wchar_t posBuf[64]{};
+        if (GetPrivateProfileStringW(L"DesktopPositions", key.c_str(), L"", posBuf, 64, g_shell.iniPath.c_str()) > 0) {
+            int c = -1, r = -1;
+            if (swscanf_s(posBuf, L"%d,%d", &c, &r) == 2 && c >= 0 && r >= 0) {
+                c = std::clamp<int>(c, 0, maxCols - 1);
+                r = std::clamp<int>(r, 0, maxRows - 1);
+                size_t cellIdx = static_cast<size_t>(c) * static_cast<size_t>(maxRows) + static_cast<size_t>(r);
+                if (!occupied[cellIdx]) {
+                    occupied[cellIdx] = true;
+                    placed[i] = true;
+                    d.gridCol = c;
+                    d.gridRow = r;
+                    int x = 14 + c * cellW;
+                    int y = 14 + r * cellH;
+                    d.rc = {x, y, x + cellW - 6, y + cellH - 6};
+                }
+            }
+        }
+    }
+
+    int nextCol = 0, nextRow = 0;
+    for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) {
+        if (placed[i]) continue;
+        while (nextCol < maxCols) {
+            size_t cellIdx = static_cast<size_t>(nextCol) * static_cast<size_t>(maxRows) + static_cast<size_t>(nextRow);
+            if (!occupied[cellIdx]) {
+                occupied[cellIdx] = true;
+                break;
+            }
+            if (++nextRow >= maxRows) { nextRow = 0; ++nextCol; }
+        }
+        int c = std::min<int>(nextCol, maxCols - 1);
+        int r = std::min<int>(nextRow, maxRows - 1);
+        auto& d = g_shell.desktopItems[i];
+        d.gridCol = c;
+        d.gridRow = r;
+        int x = 14 + c * cellW;
+        int y = 14 + r * cellH;
         d.rc = {x, y, x + cellW - 6, y + cellH - 6};
-        if (++row >= maxRows) { row = 0; ++col; }
+        if (++nextRow >= maxRows) { nextRow = 0; ++nextCol; }
     }
     if (g_shell.hwndDesktop) InvalidateRect(g_shell.hwndDesktop, nullptr, FALSE);
 }
@@ -1286,10 +1485,47 @@ void PaintDesktopHost(HWND hwnd, HDC hdc, const RECT& dirty) {
         DrawTextW(mem, d.name.c_str(), -1, &txtRc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
+    if (g_shell.deskDragging && g_shell.deskDragIdx >= 0 && static_cast<size_t>(g_shell.deskDragIdx) < g_shell.desktopItems.size()) {
+        const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.deskDragIdx)];
+        int lw = d.rc.right - d.rc.left;
+        int lh = d.rc.bottom - d.rc.top;
+        int gx = (g_shell.deskDragCur.x - g_shell.deskDragOffset.x) - dx;
+        int gy = (g_shell.deskDragCur.y - g_shell.deskDragOffset.y) - dy;
+        RECT ghostLocal{gx, gy, gx + lw, gy + lh};
+        RECT inter{}, memBounds{0, 0, dw, dh};
+        if (IntersectRect(&inter, &ghostLocal, &memBounds)) {
+            Gdiplus::SolidBrush gFill(Gdiplus::Color(92, 0, 184, 236));
+            Gdiplus::Pen gBorder(Gdiplus::Color(220, 0, 210, 255), 1.5f);
+            Gdiplus::GraphicsPath gp;
+            float diam = 12.0f;
+            float fx = static_cast<float>(gx), fy = static_cast<float>(gy);
+            float fw = static_cast<float>(lw), fh = static_cast<float>(lh);
+            gp.AddArc(fx, fy, diam, diam, 180.0f, 90.0f);
+            gp.AddArc(fx + fw - diam, fy, diam, diam, 270.0f, 90.0f);
+            gp.AddArc(fx + fw - diam, fy + fh - diam, diam, diam, 0.0f, 90.0f);
+            gp.AddArc(fx, fy + fh - diam, diam, diam, 90.0f, 90.0f);
+            gp.CloseFigure();
+            g.FillPath(&gFill, &gp);
+            g.DrawPath(&gBorder, &gp);
+
+            int icPx = (g_shell.deskIconSizeMode == 0) ? 24 : ((g_shell.deskIconSizeMode == 2) ? 48 : 32);
+            if (d.hIcon) DrawIconEx(mem, gx + (lw - icPx) / 2, gy + 7, d.hIcon, icPx, icPx, 0, nullptr, DI_NORMAL);
+        }
+    }
+
     BitBlt(hdc, dx, dy, dw, dh, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
+}
+
+void SaveDesktopPositionsToIni() {
+    WritePrivateProfileStringW(L"DesktopPositions", nullptr, nullptr, g_shell.iniPath.c_str());
+    for (const auto& d : g_shell.desktopItems) {
+        std::wstring key = fs::path(d.path).filename().wstring();
+        std::wstring val = std::to_wstring(d.gridCol) + L"," + std::to_wstring(d.gridRow);
+        WritePrivateProfileStringW(L"DesktopPositions", key.c_str(), val.c_str(), g_shell.iniPath.c_str());
+    }
 }
 
 LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1308,6 +1544,24 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (g_shell.deskMouseDown && g_shell.deskDragIdx >= 0 && static_cast<size_t>(g_shell.deskDragIdx) < g_shell.desktopItems.size()) {
+                if (!g_shell.deskDragging && (std::abs(pt.x - g_shell.deskDragStart.x) >= 6 || std::abs(pt.y - g_shell.deskDragStart.y) >= 6)) {
+                    g_shell.deskDragging = true;
+                }
+                if (g_shell.deskDragging) {
+                    if (g_shell.deskHasGhostPrev) InvalidateRect(hwnd, &g_shell.deskGhostPrevRc, FALSE);
+                    g_shell.deskDragCur = pt;
+                    const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.deskDragIdx)];
+                    int lw = d.rc.right - d.rc.left;
+                    int lh = d.rc.bottom - d.rc.top;
+                    int gx = pt.x - g_shell.deskDragOffset.x;
+                    int gy = pt.y - g_shell.deskDragOffset.y;
+                    g_shell.deskGhostPrevRc = {gx - 3, gy - 3, gx + lw + 3, gy + lh + 3};
+                    g_shell.deskHasGhostPrev = true;
+                    InvalidateRect(hwnd, &g_shell.deskGhostPrevRc, FALSE);
+                    return 0;
+                }
+            }
             int found = -1;
             for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
             if (found != g_shell.hoverDeskIdx) {
@@ -1337,8 +1591,84 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateDesktopItem(hwnd, prev);
                 InvalidateDesktopItem(hwnd, found);
             }
+            if (found >= 0) {
+                g_shell.deskMouseDown = true;
+                g_shell.deskDragging = false;
+                g_shell.deskDragIdx = found;
+                g_shell.deskDragStart = pt;
+                g_shell.deskDragCur = pt;
+                g_shell.deskDragOffset = {pt.x - g_shell.desktopItems[static_cast<size_t>(found)].rc.left,
+                                          pt.y - g_shell.desktopItems[static_cast<size_t>(found)].rc.top};
+                g_shell.deskHasGhostPrev = false;
+                SetCapture(hwnd);
+            }
             return 0;
         }
+        case WM_LBUTTONUP: {
+            if (g_shell.deskMouseDown) {
+                ReleaseCapture();
+                bool wasDragging = g_shell.deskDragging;
+                int dragIdx = g_shell.deskDragIdx;
+                g_shell.deskMouseDown = false;
+                g_shell.deskDragging = false;
+                g_shell.deskDragIdx = -1;
+                if (g_shell.deskHasGhostPrev) {
+                    InvalidateRect(hwnd, &g_shell.deskGhostPrevRc, FALSE);
+                    g_shell.deskHasGhostPrev = false;
+                }
+                if (wasDragging && dragIdx >= 0 && static_cast<size_t>(dragIdx) < g_shell.desktopItems.size()) {
+                    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                    int cellW = (g_shell.deskIconSizeMode == 0) ? 74 : ((g_shell.deskIconSizeMode == 2) ? 108 : 88);
+                    int cellH = (g_shell.deskIconSizeMode == 0) ? 74 : ((g_shell.deskIconSizeMode == 2) ? 106 : 88);
+                    int screenW = GetSystemMetrics(SM_CXSCREEN) - 24;
+                    int screenH = GetSystemMetrics(SM_CYSCREEN) - TASKBAR_HEIGHT - 16;
+                    int maxCols = std::max<int>(1, screenW / cellW);
+                    int maxRows = std::max<int>(1, screenH / cellH);
+
+                    int dropCol = std::clamp<int>((pt.x - 14) / cellW, 0, maxCols - 1);
+                    int dropRow = std::clamp<int>((pt.y - 14) / cellH, 0, maxRows - 1);
+
+                    auto& dragged = g_shell.desktopItems[static_cast<size_t>(dragIdx)];
+                    if (dropCol != dragged.gridCol || dropRow != dragged.gridRow) {
+                        int oldCol = dragged.gridCol, oldRow = dragged.gridRow;
+                        InvalidateDesktopItem(hwnd, dragIdx);
+
+                        for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) {
+                            if (static_cast<int>(i) == dragIdx) continue;
+                            auto& other = g_shell.desktopItems[i];
+                            if (other.gridCol == dropCol && other.gridRow == dropRow) {
+                                InvalidateDesktopItem(hwnd, static_cast<int>(i));
+                                other.gridCol = oldCol;
+                                other.gridRow = oldRow;
+                                int ox = 14 + oldCol * cellW, oy = 14 + oldRow * cellH;
+                                other.rc = {ox, oy, ox + cellW - 6, oy + cellH - 6};
+                                InvalidateDesktopItem(hwnd, static_cast<int>(i));
+                                break;
+                            }
+                        }
+
+                        dragged.gridCol = dropCol;
+                        dragged.gridRow = dropRow;
+                        int nx = 14 + dropCol * cellW, ny = 14 + dropRow * cellH;
+                        dragged.rc = {nx, ny, nx + cellW - 6, ny + cellH - 6};
+                        InvalidateDesktopItem(hwnd, dragIdx);
+                        SaveDesktopPositionsToIni();
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (g_shell.deskMouseDown || g_shell.deskDragging) {
+                g_shell.deskMouseDown = false;
+                g_shell.deskDragging = false;
+                g_shell.deskDragIdx = -1;
+                if (g_shell.deskHasGhostPrev) {
+                    InvalidateRect(hwnd, &g_shell.deskGhostPrevRc, FALSE);
+                    g_shell.deskHasGhostPrev = false;
+                }
+            }
+            return 0;
         case WM_LBUTTONDBLCLK: {
             if (g_shell.selectedDeskIdx >= 0 && static_cast<size_t>(g_shell.selectedDeskIdx) < g_shell.desktopItems.size()) {
                 const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.selectedDeskIdx)];
@@ -1369,6 +1699,8 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(viewSub, MF_STRING | (g_shell.deskIconSizeMode == 2 ? MF_CHECKED : 0), IDM_DESK_SIZE_LARGE, L"Large icons");
             AppendMenuW(viewSub, MF_STRING | (g_shell.deskIconSizeMode == 1 ? MF_CHECKED : 0), IDM_DESK_SIZE_MEDIUM, L"Medium icons");
             AppendMenuW(viewSub, MF_STRING | (g_shell.deskIconSizeMode == 0 ? MF_CHECKED : 0), IDM_DESK_SIZE_SMALL, L"Small icons");
+            AppendMenuW(viewSub, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(viewSub, MF_STRING, IDM_DESK_RESET_LAYOUT, L"Auto-arrange (Reset Positions)");
             AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(viewSub), L"View (Icon Size)");
             AppendMenuW(m, MF_STRING, IDM_DESK_NEW_FOLDER, L"New Folder");
             AppendMenuW(m, MF_STRING, IDM_DESK_REFRESH, L"Refresh");
@@ -1424,6 +1756,10 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     LoadWallpaperAndDesktopIcons();
                     return 0;
                 }
+                case IDM_DESK_RESET_LAYOUT:
+                    WritePrivateProfileStringW(L"DesktopPositions", nullptr, nullptr, g_shell.iniPath.c_str());
+                    LoadWallpaperAndDesktopIcons();
+                    return 0;
                 case IDM_DESK_REFRESH: LoadWallpaperAndDesktopIcons(); return 0;
                 case IDM_DESK_TERMINAL: LaunchTerminalAtProfile(); return 0;
                 case IDM_DESK_HUB: OpenHubWindow(false); return 0;
@@ -1900,9 +2236,16 @@ void RebuildTaskbarSlots(bool forceRebuild) {
     g_shell.lastStateKey = stateKey;
 
     for (auto it = g_shell.windowIconCache.begin(); it != g_shell.windowIconCache.end(); ) {
-        if (!IsWindow(it->first)) it = g_shell.windowIconCache.erase(it);
-        else ++it;
+        if (!IsWindow(it->first)) {
+            g_shell.crispIconCache.erase(it->second);
+            if (g_shell.windowIconOwned[it->first] && it->second) DestroyIcon(it->second);
+            g_shell.windowIconOwned.erase(it->first);
+            it = g_shell.windowIconCache.erase(it);
+        } else ++it;
     }
+    g_shell.runningWinOrder.erase(
+        std::remove_if(g_shell.runningWinOrder.begin(), g_shell.runningWinOrder.end(), [](HWND h) { return !IsWindow(h); }),
+        g_shell.runningWinOrder.end());
 
     g_shell.slots.clear();
     int x = 6;
@@ -1915,11 +2258,10 @@ void RebuildTaskbarSlots(bool forceRebuild) {
     x += 2;
 
     int trayRightX = w - 14;
-    if (g_shell.enableTrayFlyouts) trayRightX -= 170;
-    int trayAppsW = static_cast<int>(g_shell.trayIcons.size()) * 28 + 8;
+    if (g_shell.enableTrayFlyouts) trayRightX -= 154;
+    int trayAppsW = static_cast<int>(g_shell.trayIcons.size()) * 24 + 8;
     int rightLimit = trayRightX - trayAppsW;
 
-    // Merge pinned apps with matching running windows (no duplicate icons)
     std::vector<bool> winMatched(liveWindows.size(), false);
     for (const auto& pin : g_shell.pinnedApps) {
         if (x + iconBtnW > rightLimit) break;
@@ -1938,33 +2280,43 @@ void RebuildTaskbarSlots(bool forceRebuild) {
         x += iconBtnW + 2;
     }
 
-    // Remaining unpinned running windows
+    std::vector<size_t> unpinnedIndices;
     for (size_t wi = 0; wi < liveWindows.size(); ++wi) {
-        if (winMatched[wi] || x + iconBtnW > rightLimit) continue;
+        if (winMatched[wi]) continue;
+        if (std::find(g_shell.runningWinOrder.begin(), g_shell.runningWinOrder.end(), liveWindows[wi].hwnd) == g_shell.runningWinOrder.end()) {
+            g_shell.runningWinOrder.push_back(liveWindows[wi].hwnd);
+        }
+        unpinnedIndices.push_back(wi);
+    }
+    std::sort(unpinnedIndices.begin(), unpinnedIndices.end(), [&](size_t a, size_t b) {
+        auto ia = std::find(g_shell.runningWinOrder.begin(), g_shell.runningWinOrder.end(), liveWindows[a].hwnd);
+        auto ib = std::find(g_shell.runningWinOrder.begin(), g_shell.runningWinOrder.end(), liveWindows[b].hwnd);
+        return ia < ib;
+    });
+
+    for (size_t wi : unpinnedIndices) {
+        if (x + iconBtnW > rightLimit) break;
         const auto& lw = liveWindows[wi];
         g_shell.slots.push_back(BarSlot{BarSlotKind::AppIcon, {x, 0, x + iconBtnW, TASKBAR_HEIGHT},
             lw.title, GetWindowProcessExePath(lw.hwnd), lw.hwnd, ExtractIconForWindow(lw.hwnd), false, true, lw.hwnd == fg, -1});
         x += iconBtnW + 2;
     }
 
-    // System tray app icons (Goldilocks 28px slot, 18x18 icons)
-    int tx = trayRightX - 28;
+    int tx = trayRightX - 24;
     for (int i = static_cast<int>(g_shell.trayIcons.size()) - 1; i >= 0; --i) {
         if (tx < x + 8) break;
-        g_shell.trayIcons[static_cast<size_t>(i)].rc = {tx, 0, tx + 26, TASKBAR_HEIGHT};
+        g_shell.trayIcons[static_cast<size_t>(i)].rc = {tx, 0, tx + 22, TASKBAR_HEIGHT};
         std::wstring tip = g_shell.trayIcons[static_cast<size_t>(i)].tip.empty() ? L"Tray App" : g_shell.trayIcons[static_cast<size_t>(i)].tip;
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayApp, {tx, 0, tx + 26, TASKBAR_HEIGHT}, tip, L"", nullptr, g_shell.trayIcons[static_cast<size_t>(i)].hIcon, false, false, false, i});
-        tx -= 28;
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayApp, {tx, 0, tx + 22, TASKBAR_HEIGHT}, tip, L"", nullptr, g_shell.trayIcons[static_cast<size_t>(i)].hIcon, false, false, false, i});
+        tx -= 24;
     }
 
-    // Show Desktop strip on far right edge (beside calendar/clock)
     g_shell.slots.push_back(BarSlot{BarSlotKind::ShowDesktop, {w - 10, 0, w, TASKBAR_HEIGHT}, L"Show Desktop"});
 
-    // Vector Net, Vol, and Calendar+Clock icons on far right
     if (g_shell.enableTrayFlyouts) {
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayClock, {w - 98, 0, w - 14, TASKBAR_HEIGHT}, g_shell.clockText + L" " + g_shell.dateText});
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayVol, {w - 136, 0, w - 100, TASKBAR_HEIGHT}, g_shell.volMuted ? L"Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%")});
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayNet, {w - 174, 0, w - 138, TASKBAR_HEIGHT}, g_shell.netOnline ? L"Open Network Connections" : L"Network: Offline (Click for Connections)"});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayClock, {w - 92, 0, w - 14, TASKBAR_HEIGHT}, g_shell.clockText + L" " + g_shell.dateText});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayVol, {w - 124, 0, w - 94, TASKBAR_HEIGHT}, g_shell.volMuted ? L"Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%")});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayNet, {w - 156, 0, w - 126, TASKBAR_HEIGHT}, g_shell.netOnline ? L"Open Network Connections" : L"Network: Offline (Click for Connections)"});
     }
 
     UpdateTaskbarTooltips();
@@ -2071,7 +2423,19 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
                 g.DrawPath(&p, &bp);
                 g.DrawPath(&p, &cp);
             } else if (s.kind == BarSlotKind::AppIcon && s.hIcon) {
-                DrawIconEx(memDC, static_cast<int>(cx) - 13, static_cast<int>(cy) - 13, s.hIcon, 26, 26, 0, nullptr, DI_NORMAL);
+                bool isBeingDragged = (g_shell.barDragging && static_cast<int>(i) == g_shell.barDragSlotIdx);
+                if (isBeingDragged) {
+                    Gdiplus::GraphicsPath dp;
+                    AddRoundedRectPath(dp, static_cast<float>(s.rc.left + 2), 4.0f,
+                        static_cast<float>(s.rc.right - s.rc.left - 4), static_cast<float>(h - 8), 7.0f);
+                    Gdiplus::Pen dPen(Gdiplus::Color(220, 0, 198, 248), 1.5f);
+                    g.DrawPath(&dPen, &dp);
+                }
+                if (Gdiplus::Bitmap* crisp = GetCachedCrispIcon(s.hIcon, 26)) {
+                    g.DrawImage(crisp, static_cast<int>(cx) - 13, static_cast<int>(cy) - 13, 26, 26);
+                } else {
+                    DrawIconEx(memDC, static_cast<int>(cx) - 13, static_cast<int>(cy) - 13, s.hIcon, 26, 26, 0, nullptr, DI_NORMAL);
+                }
                 if (s.isRunning) {
                     Gdiplus::SolidBrush ind(s.isActive ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 138, 152, 174));
                     float iw = s.isActive ? 22.0f : 11.0f;
@@ -2080,46 +2444,46 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
                     g.FillPath(&ind, &ip);
                 }
             } else if (s.kind == BarSlotKind::TrayApp && s.hIcon) {
-                DrawIconEx(memDC, static_cast<int>(cx) - 9, static_cast<int>(cy) - 9, s.hIcon, 18, 18, 0, nullptr, DI_NORMAL);
+                DrawIconEx(memDC, static_cast<int>(cx) - 8, static_cast<int>(cy) - 8, s.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
             } else if (s.kind == BarSlotKind::TrayNet) {
                 Gdiplus::Color col = g_shell.netOnline ? Gdiplus::Color(255, 224, 236, 248) : Gdiplus::Color(255, 235, 92, 102);
-                Gdiplus::Pen p(col, 1.7f);
+                Gdiplus::Pen p(col, 1.5f);
                 p.SetStartCap(Gdiplus::LineCapRound); p.SetEndCap(Gdiplus::LineCapRound);
                 Gdiplus::GraphicsPath mp;
-                AddRoundedRectPath(mp, cx - 7.4f, cy - 6.3f, 14.8f, 9.8f, 1.9f);
+                AddRoundedRectPath(mp, cx - 6.2f, cy - 5.4f, 12.4f, 8.2f, 1.6f);
                 g.DrawPath(&p, &mp);
-                g.DrawLine(&p, cx, cy + 3.6f, cx, cy + 6.5f);
-                g.DrawLine(&p, cx - 4.2f, cy + 6.5f, cx + 4.2f, cy + 6.5f);
-                if (!g_shell.netOnline) g.DrawLine(&p, cx - 6.2f, cy - 5.8f, cx + 6.2f, cy + 5.8f);
+                g.DrawLine(&p, cx, cy + 3.0f, cx, cy + 5.4f);
+                g.DrawLine(&p, cx - 3.6f, cy + 5.4f, cx + 3.6f, cy + 5.4f);
+                if (!g_shell.netOnline) g.DrawLine(&p, cx - 5.2f, cy - 5.0f, cx + 5.2f, cy + 5.0f);
             } else if (s.kind == BarSlotKind::TrayVol) {
                 Gdiplus::Color col = g_shell.volMuted ? Gdiplus::Color(255, 235, 95, 105) : Gdiplus::Color(255, 224, 236, 248);
                 Gdiplus::SolidBrush sb(col);
                 Gdiplus::PointF spk[6] = {
-                    {cx - 8.0f, cy - 2.8f}, {cx - 4.2f, cy - 2.8f}, {cx + 0.9f, cy - 6.8f},
-                    {cx + 0.9f, cy + 6.8f}, {cx - 4.2f, cy + 2.8f}, {cx - 8.0f, cy + 2.8f}
+                    {cx - 6.8f, cy - 2.4f}, {cx - 3.6f, cy - 2.4f}, {cx + 0.8f, cy - 5.8f},
+                    {cx + 0.8f, cy + 5.8f}, {cx - 3.6f, cy + 2.4f}, {cx - 6.8f, cy + 2.4f}
                 };
                 g.FillPolygon(&sb, spk, 6);
-                Gdiplus::Pen p(col, 1.6f);
+                Gdiplus::Pen p(col, 1.45f);
                 p.SetStartCap(Gdiplus::LineCapRound); p.SetEndCap(Gdiplus::LineCapRound);
                 if (g_shell.volMuted) {
-                    g.DrawLine(&p, cx + 3.6f, cy - 3.0f, cx + 8.8f, cy + 3.0f);
-                    g.DrawLine(&p, cx + 8.8f, cy - 3.0f, cx + 3.6f, cy + 3.0f);
+                    g.DrawLine(&p, cx + 3.0f, cy - 2.5f, cx + 7.4f, cy + 2.5f);
+                    g.DrawLine(&p, cx + 7.4f, cy - 2.5f, cx + 3.0f, cy + 2.5f);
                 } else {
-                    if (g_shell.volPercent > 0) g.DrawArc(&p, cx - 0.4f, cy - 3.9f, 6.1f, 7.8f, -48.0f, 96.0f);
-                    if (g_shell.volPercent > 45) g.DrawArc(&p, cx + 0.5f, cy - 6.8f, 8.6f, 13.6f, -52.0f, 104.0f);
+                    if (g_shell.volPercent > 0) g.DrawArc(&p, cx - 0.3f, cy - 3.2f, 5.2f, 6.4f, -48.0f, 96.0f);
+                    if (g_shell.volPercent > 45) g.DrawArc(&p, cx + 0.4f, cy - 5.6f, 7.2f, 11.2f, -52.0f, 104.0f);
                 }
             } else if (s.kind == BarSlotKind::TrayClock) {
-                float ix = static_cast<float>(s.rc.left + 8);
-                Gdiplus::Pen p(Gdiplus::Color(255, 0, 195, 245), 1.55f);
+                float ix = static_cast<float>(s.rc.left + 7);
+                Gdiplus::Pen p(Gdiplus::Color(255, 0, 195, 245), 1.4f);
                 Gdiplus::GraphicsPath cp;
-                AddRoundedRectPath(cp, ix, cy - 6.4f, 13.4f, 12.8f, 2.0f);
+                AddRoundedRectPath(cp, ix, cy - 5.6f, 11.6f, 11.2f, 1.8f);
                 g.DrawPath(&p, &cp);
-                g.DrawLine(&p, ix, cy - 2.3f, ix + 13.4f, cy - 2.3f);
+                g.DrawLine(&p, ix, cy - 2.0f, ix + 11.6f, cy - 2.0f);
 
                 SelectObject(memDC, g_shell.hSmallFont);
                 SetTextColor(memDC, RGB(236, 242, 248));
-                RECT tRc{s.rc.left + 25, 5, s.rc.right - 4, 22};
-                RECT dRc{s.rc.left + 25, 22, s.rc.right - 4, 39};
+                RECT tRc{s.rc.left + 22, 5, s.rc.right - 4, 22};
+                RECT dRc{s.rc.left + 22, 22, s.rc.right - 4, 39};
                 DrawTextW(memDC, g_shell.clockText.c_str(), -1, &tRc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SetTextColor(memDC, RGB(155, 168, 185));
                 DrawTextW(memDC, g_shell.dateText.c_str(), -1, &dRc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2975,8 +3339,80 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_PAINT: { PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps); PaintTaskbar(hwnd, hdc); EndPaint(hwnd, &ps); return 0; }
 
+        case WM_LBUTTONDOWN: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            g_shell.barMouseDown = false;
+            g_shell.barDragging = false;
+            g_shell.barDragSlotIdx = -1;
+            for (size_t i = 0; i < g_shell.slots.size(); ++i) {
+                if (PtInRect(&g_shell.slots[i].rc, pt) && g_shell.slots[i].kind == BarSlotKind::AppIcon) {
+                    g_shell.barMouseDown = true;
+                    g_shell.barDragSlotIdx = static_cast<int>(i);
+                    g_shell.barDragStartX = pt.x;
+                    g_shell.barDragCurX = pt.x;
+                    SetCapture(hwnd);
+                    break;
+                }
+            }
+            return 0;
+        }
+
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (g_shell.barMouseDown && g_shell.barDragSlotIdx >= 0 && static_cast<size_t>(g_shell.barDragSlotIdx) < g_shell.slots.size()) {
+                if (!g_shell.barDragging && std::abs(pt.x - g_shell.barDragStartX) >= 6) {
+                    g_shell.barDragging = true;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                if (g_shell.barDragging) {
+                    g_shell.barDragCurX = pt.x;
+                    int targetIdx = -1;
+                    for (size_t i = 0; i < g_shell.slots.size(); ++i) {
+                        if (g_shell.slots[i].kind == BarSlotKind::AppIcon &&
+                            pt.x >= g_shell.slots[i].rc.left && pt.x <= g_shell.slots[i].rc.right) {
+                            targetIdx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    if (targetIdx >= 0 && targetIdx != g_shell.barDragSlotIdx) {
+                        const auto& srcSlot = g_shell.slots[static_cast<size_t>(g_shell.barDragSlotIdx)];
+                        const auto& dstSlot = g_shell.slots[static_cast<size_t>(targetIdx)];
+                        if (srcSlot.isPinned && dstSlot.isPinned) {
+                            auto findPinIdx = [&](const std::wstring& p) -> int {
+                                for (size_t k = 0; k < g_shell.pinnedApps.size(); ++k) {
+                                    if (_wcsicmp(g_shell.pinnedApps[k].path.c_str(), p.c_str()) == 0) return static_cast<int>(k);
+                                }
+                                return -1;
+                            };
+                            int piA = findPinIdx(srcSlot.path);
+                            int piB = findPinIdx(dstSlot.path);
+                            if (piA >= 0 && piB >= 0 && piA != piB) {
+                                PinnedItem moved = std::move(g_shell.pinnedApps[static_cast<size_t>(piA)]);
+                                g_shell.pinnedApps.erase(g_shell.pinnedApps.begin() + piA);
+                                g_shell.pinnedApps.insert(g_shell.pinnedApps.begin() + piB, std::move(moved));
+                                SavePinnedAppsToIni();
+                                g_shell.barDragSlotIdx = targetIdx;
+                                g_shell.hoverIndex = targetIdx;
+                                RebuildTaskbarSlots(true);
+                            }
+                        } else if (!srcSlot.isPinned && !dstSlot.isPinned && srcSlot.targetHwnd && dstSlot.targetHwnd) {
+                            auto ia = std::find(g_shell.runningWinOrder.begin(), g_shell.runningWinOrder.end(), srcSlot.targetHwnd);
+                            auto ib = std::find(g_shell.runningWinOrder.begin(), g_shell.runningWinOrder.end(), dstSlot.targetHwnd);
+                            if (ia != g_shell.runningWinOrder.end() && ib != g_shell.runningWinOrder.end() && ia != ib) {
+                                HWND movedH = *ia;
+                                size_t posB = static_cast<size_t>(ib - g_shell.runningWinOrder.begin());
+                                g_shell.runningWinOrder.erase(ia);
+                                if (posB > g_shell.runningWinOrder.size()) posB = g_shell.runningWinOrder.size();
+                                g_shell.runningWinOrder.insert(g_shell.runningWinOrder.begin() + static_cast<ptrdiff_t>(posB), movedH);
+                                g_shell.barDragSlotIdx = targetIdx;
+                                g_shell.hoverIndex = targetIdx;
+                                RebuildTaskbarSlots(true);
+                            }
+                        }
+                    }
+                    return 0;
+                }
+            }
             int found = -1;
             for (size_t i = 0; i < g_shell.slots.size(); ++i) if (PtInRect(&g_shell.slots[i].rc, pt)) { found = static_cast<int>(i); break; }
             if (found != g_shell.hoverIndex) { g_shell.hoverIndex = found; InvalidateRect(hwnd, nullptr, FALSE); }
@@ -2985,10 +3421,28 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSELEAVE:
-            if (g_shell.hoverIndex != -1) { g_shell.hoverIndex = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (!g_shell.barDragging && g_shell.hoverIndex != -1) { g_shell.hoverIndex = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (g_shell.barMouseDown || g_shell.barDragging) {
+                g_shell.barMouseDown = false;
+                g_shell.barDragging = false;
+                g_shell.barDragSlotIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
 
         case WM_LBUTTONUP: {
+            bool wasDragging = g_shell.barDragging;
+            if (g_shell.barMouseDown) {
+                ReleaseCapture();
+                g_shell.barMouseDown = false;
+                g_shell.barDragging = false;
+                g_shell.barDragSlotIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (wasDragging) return 0;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             for (const auto& s : g_shell.slots) if (PtInRect(&s.rc, pt)) { TriggerSlotAction(s, false); break; }
             return 0;
@@ -3028,6 +3482,25 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const auto& s = g_shell.slots[i];
                 if (!PtInRect(&s.rc, pt)) continue;
 
+                if (s.kind == BarSlotKind::Start) {
+                    HMENU m = CreatePopupMenu();
+                    AppendMenuW(m, MF_STRING, IDM_START_CMD, L"Command Prompt");
+                    AppendMenuW(m, MF_STRING, IDM_START_CMD_ADMIN, L"Command Prompt (Admin)");
+                    AppendMenuW(m, MF_STRING, IDM_START_PS, L"Windows PowerShell");
+                    AppendMenuW(m, MF_STRING, IDM_START_PS_ADMIN, L"Windows PowerShell (Admin)");
+                    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(m, MF_STRING, IDM_BAR_TASKMGR, L"Task Manager");
+                    AppendMenuW(m, MF_STRING, IDM_BAR_EXPLORER, L"ExplorerBai (Files)");
+                    AppendMenuW(m, MF_STRING, IDM_BAR_REG, L"RegBai (Registry)");
+                    AppendMenuW(m, MF_STRING, IDM_BAR_HUB, L"ShellBai Control Hub");
+                    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(m, MF_STRING, IDM_START_LOCK, L"Lock PC");
+                    AppendMenuW(m, MF_STRING, IDM_START_RESTART, L"Restart");
+                    AppendMenuW(m, MF_STRING, IDM_START_SHUTDOWN, L"Shut down");
+                    TrackPopupMenu(m, TPM_RIGHTBUTTON, scr.x, scr.y, 0, hwnd, nullptr);
+                    DestroyMenu(m);
+                    return 0;
+                }
                 if (s.kind == BarSlotKind::TrayApp || s.kind == BarSlotKind::TrayNet || s.kind == BarSlotKind::TrayVol || s.kind == BarSlotKind::TrayClock) {
                     TriggerSlotAction(s, true);
                     return 0;
@@ -3091,6 +3564,23 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_COMMAND:
             switch (LOWORD(wp)) {
+                case IDM_START_CMD: LaunchTerminalAtProfile(); return 0;
+                case IDM_START_CMD_ADMIN: {
+                    std::wstring prof = GetUserProfileDir();
+                    std::wstring args = L"/k cd /d \"" + prof + L"\"";
+                    ShellExecuteW(hwnd, L"runas", L"cmd.exe", args.c_str(), prof.c_str(), SW_SHOWNORMAL);
+                    return 0;
+                }
+                case IDM_START_PS: LaunchPath(L"powershell.exe", L"", GetUserProfileDir()); return 0;
+                case IDM_START_PS_ADMIN: {
+                    std::wstring prof = GetUserProfileDir();
+                    std::wstring args = L"-NoExit -Command \"Set-Location '" + prof + L"'\"";
+                    ShellExecuteW(hwnd, L"runas", L"powershell.exe", args.c_str(), prof.c_str(), SW_SHOWNORMAL);
+                    return 0;
+                }
+                case IDM_START_LOCK: LockWorkStation(); return 0;
+                case IDM_START_RESTART: LaunchPath(L"shutdown.exe", L"/r /t 0"); return 0;
+                case IDM_START_SHUTDOWN: LaunchPath(L"shutdown.exe", L"/s /t 0"); return 0;
                 case IDM_BAR_TASKMGR: LaunchPath(L"taskmgr.exe"); return 0;
                 case IDM_BAR_HUB: OpenHubWindow(false); return 0;
                 case IDM_BAR_EXPLORER: OpenExplorerWindow(); return 0;
@@ -3218,7 +3708,13 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FreeDesktopWallpaperCache();
             g_shell.cachedWallpaperPath.clear();
             g_shell.slots.clear();
+            g_shell.crispIconCache.clear();
+            for (const auto& [h, ic] : g_shell.windowIconCache) {
+                if (g_shell.windowIconOwned[h] && ic) DestroyIcon(ic);
+            }
             g_shell.windowIconCache.clear();
+            g_shell.windowIconOwned.clear();
+            g_shell.runningWinOrder.clear();
             g_shell.lastStateKey.clear();
 
             if (g_shell.hFont) { DeleteObject(g_shell.hFont); g_shell.hFont = nullptr; }
