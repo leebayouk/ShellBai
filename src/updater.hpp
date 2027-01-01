@@ -9,7 +9,7 @@ struct UpdateCheckResult {
     std::wstring latestVersion;
     std::wstring exeDownloadUrl;
     std::wstring shaDownloadUrl;
-    std::wstring errorText;
+    std::wstring errorMessage;
 };
 
 void StartAsyncUpdateCheck(HWND notifyHwnd);

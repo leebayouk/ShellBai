@@ -159,6 +159,7 @@ struct TrayAppIcon {
     HICON hIcon = nullptr;
     std::wstring tip;
     RECT rc{};
+    bool hidden = false;
 };
 
 enum class BarSlotKind {
@@ -1989,7 +1990,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (it != g_shell.trayIcons.end()) {
                         it->uVersion = ver;
                     } else {
-                        TrayAppIcon ti{owner, uid, 0, ver, {}, hasGuid, nullptr, L"", {}};
+                        TrayAppIcon ti{owner, uid, 0, ver, {}, hasGuid, nullptr, L"", {}, false};
                         if (hasGuid) ti.guidItem = data->nid.guidItem;
                         g_shell.trayIcons.push_back(std::move(ti));
                     }
@@ -1999,7 +2000,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (data->dwMessage == NIM_ADD || data->dwMessage == NIM_MODIFY) {
                     TrayAppIcon* target = nullptr;
                     if (it == g_shell.trayIcons.end()) {
-                        TrayAppIcon ti{owner, uid, 0, 0, {}, hasGuid, nullptr, L"", {}};
+                        TrayAppIcon ti{owner, uid, 0, 0, {}, hasGuid, nullptr, L"", {}, false};
                         if (hasGuid) ti.guidItem = data->nid.guidItem;
                         g_shell.trayIcons.push_back(std::move(ti));
                         target = &g_shell.trayIcons.back();
@@ -2009,11 +2010,30 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (hasGuid) { target->hasGuid = true; target->guidItem = data->nid.guidItem; }
                     }
                     if (flags & NIF_MESSAGE) target->callbackMsg = data->nid.uCallbackMessage;
-                    if ((flags & NIF_ICON) && data->nid.hIcon) {
-                        HICON srcIc = reinterpret_cast<HICON>(static_cast<ULONG_PTR>(data->nid.hIcon));
-                        if (HICON copy = CopyIcon(srcIc)) {
-                            if (target->hIcon) DestroyIcon(target->hIcon);
-                            target->hIcon = copy;
+                    if ((flags & NIF_STATE) && cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, dwStateMask) + sizeof(DWORD)) {
+                        if (data->nid.dwStateMask & NIS_HIDDEN) {
+                            target->hidden = (data->nid.dwState & NIS_HIDDEN) != 0;
+                        }
+                    }
+                    if (flags & NIF_ICON) {
+                        if (data->nid.hIcon) {
+                            HICON srcIc = reinterpret_cast<HICON>(static_cast<ULONG_PTR>(data->nid.hIcon));
+                            HICON copy = CopyIcon(srcIc);
+                            if (!copy && target->ownerHwnd && IsWindow(target->ownerHwnd)) {
+                                std::wstring exe = GetWindowProcessExePath(target->ownerHwnd);
+                                if (!exe.empty()) {
+                                    SHFILEINFOW sfi{};
+                                    if (SHGetFileInfoW(exe.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) {
+                                        copy = sfi.hIcon;
+                                    }
+                                }
+                            }
+                            if (copy) {
+                                if (target->hIcon) DestroyIcon(target->hIcon);
+                                target->hIcon = copy;
+                            }
+                        } else if (data->dwMessage == NIM_MODIFY) {
+                            if (target->hIcon) { DestroyIcon(target->hIcon); target->hIcon = nullptr; }
                         }
                     }
                     if ((flags & NIF_TIP) && cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, szTip) + 128) {
@@ -2424,9 +2444,13 @@ void RebuildTaskbarSlots(bool forceRebuild) {
     if (g_shell.enableClipBai && g_shell.showClipBtn) { g_shell.slots.push_back(BarSlot{BarSlotKind::Clip, {x, 0, x + iconBtnW, TASKBAR_HEIGHT}, L"ClipBai (Ctrl+Shift+B)"}); x += iconBtnW + 2; }
     x += 2;
 
+    int visibleTrayCount = 0;
+    for (const auto& t : g_shell.trayIcons) {
+        if (!t.hidden && t.hIcon != nullptr) ++visibleTrayCount;
+    }
     int trayRightX = w - 12;
     if (g_shell.enableTrayFlyouts) trayRightX -= 126;
-    int trayAppsW = static_cast<int>(g_shell.trayIcons.size()) * 20 + 6;
+    int trayAppsW = visibleTrayCount * 20 + 6;
     int rightLimit = trayRightX - trayAppsW;
 
     std::vector<bool> winMatched(liveWindows.size(), false);
@@ -2471,10 +2495,18 @@ void RebuildTaskbarSlots(bool forceRebuild) {
 
     int tx = trayRightX - 20;
     for (int i = static_cast<int>(g_shell.trayIcons.size()) - 1; i >= 0; --i) {
-        if (tx < x + 6) break;
-        g_shell.trayIcons[static_cast<size_t>(i)].rc = {tx, 0, tx + 20, TASKBAR_HEIGHT};
-        std::wstring tip = g_shell.trayIcons[static_cast<size_t>(i)].tip.empty() ? L"Tray App" : g_shell.trayIcons[static_cast<size_t>(i)].tip;
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayApp, {tx, 0, tx + 20, TASKBAR_HEIGHT}, tip, L"", nullptr, g_shell.trayIcons[static_cast<size_t>(i)].hIcon, false, false, false, i});
+        auto& ti = g_shell.trayIcons[static_cast<size_t>(i)];
+        if (ti.hidden || !ti.hIcon) {
+            ti.rc = {};
+            continue;
+        }
+        if (tx < x + 6) {
+            ti.rc = {};
+            continue;
+        }
+        ti.rc = {tx, 0, tx + 20, TASKBAR_HEIGHT};
+        std::wstring tip = ti.tip.empty() ? L"Tray App" : ti.tip;
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayApp, {tx, 0, tx + 20, TASKBAR_HEIGHT}, tip, L"", nullptr, ti.hIcon, false, false, false, i});
         tx -= 20;
     }
 
