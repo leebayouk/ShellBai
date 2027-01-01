@@ -64,6 +64,9 @@ enum ShellControlId : int {
     IDM_DESK_OPEN = 6201,
     IDM_DESK_REFRESH,
     IDM_DESK_TERMINAL,
+    IDM_DESK_NEW_FOLDER,
+    IDM_DESK_DISPLAY,
+    IDM_DESK_PERSONALIZE,
     IDM_DESK_HUB,
     IDM_DESK_PROPS,
 
@@ -225,7 +228,10 @@ struct ShellState {
 
     // Start menu state
     int startScroll = 0;
+    int startSelectedIdx = 0;
     int startHoverApp = -1;
+    RECT savedWorkArea{};
+    bool hasSavedWorkArea = false;
     int startHoverTile = -1;
     int startHoverRail = -1;
     std::vector<size_t> startFiltered;
@@ -310,6 +316,9 @@ void SetStockTaskbarVisible(bool visible) {
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        if (kb->flags & LLKHF_INJECTED) {
+            return CallNextHookEx(g_shell.hKbHook, nCode, wp, lp);
+        }
         bool isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
             if (kb->vkCode == VK_ESCAPE) {
@@ -338,10 +347,10 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 g_shell.winKeyDown = false;
                 g_shell.winComboUsed = false;
                 if (shouldToggleStart && g_shell.enableStartMenu && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+                    // Inject dummy keyup to suppress stock Start Menu, but ALWAYS let LWin/RWin WM_KEYUP pass through so Windows releases the Win key!
                     INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
                     SendInput(1, &dummy, sizeof(dummy));
                     PostMessageW(g_shell.hwndBar, WM_SHELLBAI_TOGGLE_START, 0, 0);
-                    return 1;
                 }
             }
         }
@@ -622,7 +631,12 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(m, MF_STRING, IDM_DESK_PROPS, L"Properties");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             }
-            AppendMenuW(m, MF_STRING, IDM_DESK_REFRESH, L"Refresh Desktop");
+            AppendMenuW(m, MF_STRING, IDM_DESK_NEW_FOLDER, L"New Folder");
+            AppendMenuW(m, MF_STRING, IDM_DESK_REFRESH, L"Refresh");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, IDM_DESK_DISPLAY, L"Display settings");
+            AppendMenuW(m, MF_STRING, IDM_DESK_PERSONALIZE, L"Personalize");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, IDM_DESK_TERMINAL, L"Open Terminal");
             AppendMenuW(m, MF_STRING, IDM_DESK_HUB, L"ShellBai Control Hub");
             TrackPopupMenu(m, TPM_RIGHTBUTTON, scr.x, scr.y, 0, hwnd, nullptr);
@@ -644,6 +658,22 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         sei.nShow = SW_SHOW; ShellExecuteExW(&sei);
                     }
                     return 0;
+                case IDM_DESK_NEW_FOLDER: {
+                    PWSTR desk = nullptr;
+                    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desk)) && desk) {
+                        fs::path base = fs::path(desk);
+                        CoTaskMemFree(desk);
+                        fs::path cand = base / L"New folder";
+                        for (int n = 2; fs::exists(cand) && n < 100; ++n) {
+                            cand = base / (L"New folder (" + std::to_wstring(n) + L")");
+                        }
+                        CreateDirectoryW(cand.c_str(), nullptr);
+                        LoadWallpaperAndDesktopIcons();
+                    }
+                    return 0;
+                }
+                case IDM_DESK_DISPLAY: LaunchPath(L"ms-settings:display"); return 0;
+                case IDM_DESK_PERSONALIZE: LaunchPath(L"ms-settings:personalization"); return 0;
                 case IDM_DESK_REFRESH: LoadWallpaperAndDesktopIcons(); return 0;
                 case IDM_DESK_TERMINAL: LaunchPath(L"cmd.exe"); return 0;
                 case IDM_DESK_HUB: OpenHubWindow(false); return 0;
@@ -805,6 +835,7 @@ void CaptureClipboardText() {
         (cfPng && IsClipboardFormatAvailable(cfPng))) {
         return;
     }
+    if (GetOpenClipboardWindow() != nullptr) return;
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(g_shell.hwndBar)) return;
     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
     std::wstring text;
@@ -946,6 +977,16 @@ void SetMasterVolume(int percent, bool* setMute = nullptr) {
 void RegisterTaskbarAppBar() {
     int screenW = GetSystemMetrics(SM_CXSCREEN);
     int screenH = GetSystemMetrics(SM_CYSCREEN);
+
+    if (!g_shell.hasSavedWorkArea) {
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &g_shell.savedWorkArea, 0)) {
+            g_shell.hasSavedWorkArea = true;
+        }
+    }
+
+    // Reserve taskbar space via SPI_SETWORKAREA so maximized browsers & apps stop above the taskbar even without explorer.exe
+    RECT workArea{0, 0, screenW, screenH - TASKBAR_HEIGHT};
+    SystemParametersInfoW(SPI_SETWORKAREA, 0, &workArea, SPIF_SENDCHANGE);
 
     if (g_shell.hwndDesktop) {
         SetWindowPos(g_shell.hwndDesktop, HWND_BOTTOM, 0, 0, screenW, screenH - TASKBAR_HEIGHT, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1264,6 +1305,7 @@ void FilterStartApps() {
         }
     }
     g_shell.startScroll = 0;
+    g_shell.startSelectedIdx = 0;
     if (g_shell.hwndStartPopup) InvalidateRect(g_shell.hwndStartPopup, nullptr, FALSE);
 }
 
@@ -1289,86 +1331,88 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_shell.hSmallFont);
 
-    for (size_t i = 0; i < g_shell.startRail.size(); ++i) {
-        const auto& rb = g_shell.startRail[i];
-        bool hov = (static_cast<int>(i) == g_shell.startHoverRail);
-        if (hov) {
-            HBRUSH hb = CreateSolidBrush(RGB(36, 46, 62));
-            HPEN hp = CreatePen(PS_SOLID, 1, RGB(54, 68, 90));
-            HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
-            RoundRect(mem, rb.rc.left + 2, rb.rc.top + 2, rb.rc.right - 2, rb.rc.bottom - 2, 8, 8);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(hb); DeleteObject(hp);
-        }
-        int cx = (rb.rc.left + rb.rc.right) / 2;
-        int cy = (rb.rc.top + rb.rc.bottom) / 2;
-        COLORREF icCol = hov ? RGB(0, 195, 245) : RGB(215, 226, 240);
-        if (rb.id == 8) icCol = hov ? RGB(245, 95, 105) : RGB(220, 130, 135);
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        HPEN p = CreatePen(PS_SOLID, 1, icCol);
-        HPEN p2 = CreatePen(PS_SOLID, 2, icCol);
-        HGDIOBJ op = SelectObject(mem, p);
-        HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        for (size_t i = 0; i < g_shell.startRail.size(); ++i) {
+            const auto& rb = g_shell.startRail[i];
+            bool hov = (static_cast<int>(i) == g_shell.startHoverRail);
+            if (hov) {
+                HBRUSH hb = CreateSolidBrush(RGB(34, 44, 60));
+                HPEN hp = CreatePen(PS_SOLID, 1, RGB(52, 66, 88));
+                HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
+                RoundRect(mem, rb.rc.left + 3, rb.rc.top + 2, rb.rc.right - 3, rb.rc.bottom - 2, 10, 10);
+                SelectObject(mem, ob); SelectObject(mem, op);
+                DeleteObject(hb); DeleteObject(hp);
+            }
+            float cx = (rb.rc.left + rb.rc.right) * 0.5f;
+            float cy = (rb.rc.top + rb.rc.bottom) * 0.5f;
+            Gdiplus::Color col = hov ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 212, 224, 238);
+            if (rb.id == 8) col = hov ? Gdiplus::Color(255, 248, 96, 108) : Gdiplus::Color(255, 224, 134, 140);
 
-        switch (rb.id) {
-            case 1: { // ExplorerBai Folder icon
-                HBRUSH fb = CreateSolidBrush(hov ? RGB(255, 212, 92) : RGB(236, 190, 68));
-                RECT tab{cx - 8, cy - 6, cx - 1, cy - 3}, body{cx - 8, cy - 3, cx + 8, cy + 6};
-                FillRect(mem, &tab, fb); FillRect(mem, &body, fb);
-                DeleteObject(fb);
-                break;
-            }
-            case 2: { // RegBai Registry grid/cube icon
-                Rectangle(mem, cx - 7, cy - 7, cx - 1, cy - 1);
-                Rectangle(mem, cx + 1, cy - 7, cx + 7, cy - 1);
-                Rectangle(mem, cx - 7, cy + 1, cx - 1, cy + 7);
-                Rectangle(mem, cx + 1, cy + 1, cx + 7, cy + 7);
-                break;
-            }
-            case 3: { // ShellBai Hub sliders icon
-                SelectObject(mem, p2);
-                MoveToEx(mem, cx - 7, cy - 4, nullptr); LineTo(mem, cx + 7, cy - 4);
-                MoveToEx(mem, cx - 7, cy + 4, nullptr); LineTo(mem, cx + 7, cy + 4);
-                Ellipse(mem, cx - 4, cy - 7, cx + 2, cy - 1);
-                Ellipse(mem, cx - 1, cy + 1, cx + 5, cy + 7);
-                break;
-            }
-            case 4: { // Task Manager pulse/activity icon
-                SelectObject(mem, p2);
-                MoveToEx(mem, cx - 8, cy + 1, nullptr);
-                LineTo(mem, cx - 4, cy + 1);
-                LineTo(mem, cx - 1, cy - 6);
-                LineTo(mem, cx + 2, cy + 6);
-                LineTo(mem, cx + 5, cy + 1);
-                LineTo(mem, cx + 8, cy + 1);
-                break;
-            }
-            case 5: { // Command Prompt >_ icon
-                Rectangle(mem, cx - 8, cy - 6, cx + 8, cy + 6);
-                MoveToEx(mem, cx - 5, cy - 3, nullptr); LineTo(mem, cx - 1, cy); LineTo(mem, cx - 5, cy + 3);
-                MoveToEx(mem, cx + 1, cy + 3, nullptr); LineTo(mem, cx + 5, cy + 3);
-                break;
-            }
-            case 6: { // Lock padlock icon
-                Arc(mem, cx - 4, cy - 8, cx + 4, cy, cx + 4, cy - 4, cx - 4, cy - 4);
-                Rectangle(mem, cx - 6, cy - 2, cx + 6, cy + 7);
-                break;
-            }
-            case 7: { // Restart circular arrow icon
-                SelectObject(mem, p2);
-                Arc(mem, cx - 6, cy - 6, cx + 6, cy + 6, cx + 5, cy - 2, cx - 2, cy - 6);
-                MoveToEx(mem, cx + 3, cy - 6, nullptr); LineTo(mem, cx + 6, cy - 2); LineTo(mem, cx + 1, cy - 1);
-                break;
-            }
-            case 8: { // Power button icon
-                SelectObject(mem, p2);
-                Arc(mem, cx - 6, cy - 5, cx + 6, cy + 7, cx - 4, cy - 4, cx + 4, cy - 4);
-                MoveToEx(mem, cx, cy - 8, nullptr); LineTo(mem, cx, cy);
-                break;
+            Gdiplus::Pen pen(col, 1.75f);
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            Gdiplus::SolidBrush fillBr(col);
+
+            switch (rb.id) {
+                case 1: { // Smooth rounded Folder icon
+                    Gdiplus::Color fCol = hov ? Gdiplus::Color(255, 255, 214, 96) : Gdiplus::Color(255, 238, 194, 76);
+                    Gdiplus::SolidBrush fb(fCol);
+                    g.FillRectangle(&fb, cx - 7.5f, cy - 5.5f, 6.0f, 3.0f);
+                    g.FillRectangle(&fb, cx - 7.5f, cy - 3.0f, 15.0f, 9.0f);
+                    break;
+                }
+                case 2: { // Smooth Registry 2x2 tiles
+                    g.DrawRectangle(&pen, cx - 6.5f, cy - 6.5f, 5.0f, 5.0f);
+                    g.DrawRectangle(&pen, cx + 1.5f, cy - 6.5f, 5.0f, 5.0f);
+                    g.DrawRectangle(&pen, cx - 6.5f, cy + 1.5f, 5.0f, 5.0f);
+                    g.DrawRectangle(&pen, cx + 1.5f, cy + 1.5f, 5.0f, 5.0f);
+                    break;
+                }
+                case 3: { // Smooth Hub sliders
+                    g.DrawLine(&pen, cx - 7.0f, cy - 3.5f, cx + 7.0f, cy - 3.5f);
+                    g.DrawLine(&pen, cx - 7.0f, cy + 3.5f, cx + 7.0f, cy + 3.5f);
+                    g.FillEllipse(&fillBr, cx - 4.0f, cy - 6.2f, 5.4f, 5.4f);
+                    g.FillEllipse(&fillBr, cx - 1.2f, cy + 0.8f, 5.4f, 5.4f);
+                    break;
+                }
+                case 4: { // Smooth Task Manager pulse wave
+                    Gdiplus::PointF pts[6] = {
+                        {cx - 7.5f, cy + 0.5f}, {cx - 3.8f, cy + 0.5f}, {cx - 1.2f, cy - 5.5f},
+                        {cx + 1.8f, cy + 5.5f}, {cx + 4.4f, cy + 0.5f}, {cx + 7.5f, cy + 0.5f}
+                    };
+                    g.DrawLines(&pen, pts, 6);
+                    break;
+                }
+                case 5: { // Smooth Terminal >_ icon
+                    g.DrawRectangle(&pen, cx - 7.5f, cy - 5.5f, 15.0f, 11.0f);
+                    Gdiplus::PointF chev[3] = {{cx - 4.5f, cy - 2.5f}, {cx - 1.5f, cy + 0.0f}, {cx - 4.5f, cy + 2.5f}};
+                    g.DrawLines(&pen, chev, 3);
+                    g.DrawLine(&pen, cx + 0.5f, cy + 2.5f, cx + 4.5f, cy + 2.5f);
+                    break;
+                }
+                case 6: { // Smooth Padlock icon
+                    g.DrawArc(&pen, cx - 3.5f, cy - 7.5f, 7.0f, 7.0f, 180.0f, 180.0f);
+                    g.DrawRectangle(&pen, cx - 5.5f, cy - 2.0f, 11.0f, 8.0f);
+                    break;
+                }
+                case 7: { // Smooth Restart circular arrow
+                    g.DrawArc(&pen, cx - 6.0f, cy - 6.0f, 12.0f, 12.0f, 35.0f, 290.0f);
+                    Gdiplus::PointF head[3] = {{cx + 2.2f, cy - 6.2f}, {cx + 5.8f, cy - 3.0f}, {cx + 1.8f, cy - 2.0f}};
+                    g.DrawLines(&pen, head, 3);
+                    break;
+                }
+                case 8: { // Smooth Power icon
+                    g.DrawArc(&pen, cx - 6.0f, cy - 5.0f, 12.0f, 12.0f, -55.0f, 290.0f);
+                    g.DrawLine(&pen, cx, cy - 7.5f, cx, cy - 0.5f);
+                    break;
+                }
             }
         }
-        SelectObject(mem, ob); SelectObject(mem, op);
-        DeleteObject(p); DeleteObject(p2);
     }
 
     // Compact All Apps & Folders list (no Pinned tiles)
@@ -1386,14 +1430,22 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
         if (idx < 0 || static_cast<size_t>(idx) >= g_shell.startFiltered.size()) break;
         const auto& app = g_shell.shortcuts[g_shell.startFiltered[static_cast<size_t>(idx)]];
         RECT rowRc{56, listTop + i * rowH, w - 10, listTop + (i + 1) * rowH - 2};
-        if (i == g_shell.startHoverApp) {
-            HBRUSH hb = CreateSolidBrush(RGB(34, 42, 56));
+        bool isSel = (idx == g_shell.startSelectedIdx);
+        bool isHov = (i == g_shell.startHoverApp);
+        if (isSel || isHov) {
+            HBRUSH hb = CreateSolidBrush(isSel ? RGB(38, 50, 68) : RGB(30, 38, 52));
             FillRect(mem, &rowRc, hb);
             DeleteObject(hb);
+            if (isSel) {
+                HBRUSH ac = CreateSolidBrush(RGB(0, 195, 245));
+                RECT bar{rowRc.left, rowRc.top + 4, rowRc.left + 3, rowRc.bottom - 4};
+                FillRect(mem, &bar, ac);
+                DeleteObject(ac);
+            }
         }
-        if (app.hIcon) DrawIconEx(mem, rowRc.left + 6, rowRc.top + 6, app.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
+        if (app.hIcon) DrawIconEx(mem, rowRc.left + 8, rowRc.top + 6, app.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
         SetTextColor(mem, app.isFolder ? RGB(242, 206, 110) : RGB(236, 242, 248));
-        RECT tr{rowRc.left + 28, rowRc.top, rowRc.right - 6, rowRc.bottom};
+        RECT tr{rowRc.left + 30, rowRc.top, rowRc.right - 6, rowRc.bottom};
         DrawTextW(mem, app.name.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
@@ -1798,13 +1850,22 @@ void UpdateFullscreenAutoHide() {
         wchar_t cls[64]{};
         GetClassNameW(fg, cls, 64);
         if (_wcsicmp(cls, L"Progman") != 0 && _wcsicmp(cls, L"WorkerW") != 0 && _wcsicmp(cls, L"ShellBaiDesktopHost") != 0) {
-            HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi{sizeof(mi)};
-            RECT wr{};
-            if (GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY) && GetWindowRect(fg, &wr)) {
-                if (wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
-                    wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom) {
-                    isFullscreen = true;
+            LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+            bool hasNormalFrame = ((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_THICKFRAME) != 0);
+            // A normal maximized browser/window is never fullscreen
+            if (!(IsZoomed(fg) && hasNormalFrame)) {
+                HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{sizeof(mi)};
+                RECT wr{};
+                bool gotRect = SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)));
+                if (!gotRect) gotRect = (GetWindowRect(fg, &wr) != FALSE);
+                if (gotRect && GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
+                    // Must genuinely cover the full physical monitor including the taskbar area (beyond rcWork)
+                    if (wr.left <= mi.rcMonitor.left + 1 && wr.top <= mi.rcMonitor.top + 1 &&
+                        wr.right >= mi.rcMonitor.right - 1 && wr.bottom >= mi.rcMonitor.bottom - 1 &&
+                        !IsZoomed(fg)) {
+                        isFullscreen = true;
+                    }
                 }
             }
         }
@@ -1882,7 +1943,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == IPC_SHUTDOWN_SHELL) DestroyWindow(hwnd);
             return 0;
 
-        case WM_CLIPBOARDUPDATE: SetTimer(hwnd, TIMER_CLIP_DEFER_ID, 90, nullptr); return 0;
+        case WM_CLIPBOARDUPDATE: SetTimer(hwnd, TIMER_CLIP_DEFER_ID, 150, nullptr); return 0;
         case WM_DISPLAYCHANGE: RegisterTaskbarAppBar(); LoadWallpaperAndDesktopIcons(); RebuildTaskbarSlots(true); return 0;
         case WM_SIZE: RebuildTaskbarSlots(true); return 0;
         case WM_ERASEBKGND: return 1;
@@ -2062,6 +2123,10 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SHAppBarMessage(ABM_REMOVE, &abd);
                 g_shell.appBarRegistered = false;
             }
+            if (g_shell.hasSavedWorkArea) {
+                SystemParametersInfoW(SPI_SETWORKAREA, 0, &g_shell.savedWorkArea, SPIF_SENDCHANGE);
+                g_shell.hasSavedWorkArea = false;
+            }
             for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartTooltip, g_shell.hwndStartPopup,
                            g_shell.hwndSearchPopup, g_shell.hwndClipPopup, g_shell.hwndVolPopup, g_shell.hwndCalPopup, g_shell.hwndNetPopup}) {
                 if (p && IsWindow(p)) DestroyWindow(p);
@@ -2169,10 +2234,30 @@ bool HandleShellAccelerator(const MSG& msg) {
             return true;
         }
     }
+    if (msg.message == WM_KEYDOWN && g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup) && !g_shell.startFiltered.empty()) {
+        int total = static_cast<int>(g_shell.startFiltered.size());
+        const int maxVisible = 12;
+        if (msg.wParam == VK_DOWN || msg.wParam == VK_UP || msg.wParam == VK_NEXT || msg.wParam == VK_PRIOR) {
+            if (msg.wParam == VK_DOWN) g_shell.startSelectedIdx = std::min(total - 1, g_shell.startSelectedIdx + 1);
+            else if (msg.wParam == VK_UP) g_shell.startSelectedIdx = std::max(0, g_shell.startSelectedIdx - 1);
+            else if (msg.wParam == VK_NEXT) g_shell.startSelectedIdx = std::min(total - 1, g_shell.startSelectedIdx + maxVisible);
+            else if (msg.wParam == VK_PRIOR) g_shell.startSelectedIdx = std::max(0, g_shell.startSelectedIdx - maxVisible);
+
+            if (g_shell.startSelectedIdx < g_shell.startScroll) g_shell.startScroll = g_shell.startSelectedIdx;
+            if (g_shell.startSelectedIdx >= g_shell.startScroll + maxVisible) g_shell.startScroll = g_shell.startSelectedIdx - maxVisible + 1;
+            InvalidateRect(g_shell.hwndStartPopup, nullptr, FALSE);
+            return true;
+        }
+    }
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
         if (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup) && !g_shell.startFiltered.empty()) {
-            std::wstring target = g_shell.shortcuts[g_shell.startFiltered[0]].path;
-            CloseAllPopups(); LaunchPath(target);
+            int sel = std::clamp(g_shell.startSelectedIdx, 0, static_cast<int>(g_shell.startFiltered.size()) - 1);
+            const auto& app = g_shell.shortcuts[g_shell.startFiltered[static_cast<size_t>(sel)]];
+            std::wstring target = app.path;
+            bool isDir = app.isFolder;
+            CloseAllPopups();
+            if (isDir) OpenExplorerAtPath(target);
+            else LaunchPath(target);
             return true;
         }
         if (g_shell.hwndSearchPopup && IsWindowVisible(g_shell.hwndSearchPopup)) {
