@@ -3,6 +3,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shlwapi.h>
+#include <dwmapi.h>
 #include <uxtheme.h>
 
 #include <algorithm>
@@ -780,11 +781,18 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_exp.origSearchProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_exp.hwndSearch, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SearchEditProc)));
 
             g_exp.hwndTree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, hwnd, ToMenuId(ID_TREE_NAV), hInst, nullptr);
-            SetWindowTheme(g_exp.hwndTree, L"Explorer", nullptr);
+            BOOL dark = TRUE;
+            DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+            SetWindowTheme(g_exp.hwndTree, L"DarkMode_Explorer", nullptr);
+            TreeView_SetBkColor(g_exp.hwndTree, RGB(24, 24, 24));
+            TreeView_SetTextColor(g_exp.hwndTree, RGB(235, 235, 235));
             TreeView_SetImageList(g_exp.hwndTree, g_exp.hSysImageList, TVSIL_NORMAL);
 
             g_exp.hwndList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, hwnd, ToMenuId(ID_LIST_FILES), hInst, nullptr);
-            SetWindowTheme(g_exp.hwndList, L"Explorer", nullptr);
+            SetWindowTheme(g_exp.hwndList, L"DarkMode_Explorer", nullptr);
+            ListView_SetBkColor(g_exp.hwndList, RGB(20, 20, 20));
+            ListView_SetTextColor(g_exp.hwndList, RGB(235, 235, 235));
+            ListView_SetTextBkColor(g_exp.hwndList, RGB(20, 20, 20));
             ListView_SetExtendedListViewStyle(g_exp.hwndList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP);
             ListView_SetImageList(g_exp.hwndList, g_exp.hSysImageList, LVSIL_SMALL);
 

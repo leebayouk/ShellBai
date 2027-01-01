@@ -333,6 +333,7 @@ void WriteEmergencyDesktopScript() {
         << "title ShellBai Emergency Windows Restore\n"
         << "echo Restoring stock Windows Explorer shell and services...\n"
         << "reg delete \"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /f >nul 2>&1\n"
+        << "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot\" /v Shell /t REG_SZ /d \"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /f >nul 2>&1\n"
         << "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /t REG_SZ /d \"explorer.exe\" /f >nul 2>&1\n"
         << "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\" /v EnableTransparency /t REG_DWORD /d 1 /f >nul 2>&1\n"
         << "reg add \"HKCU\\Software\\Microsoft\\Windows\\DWM\" /v EnableAeroPeek /t REG_DWORD /d 1 /f >nul 2>&1\n"
@@ -438,7 +439,7 @@ void LoadCurrentSettingsIntoUI() {
 }
 
 void ApplyToggles() {
-    bool needsAdmin = IsChecked(g_hub.chkTiWorkerManual) || IsChecked(g_hub.chkRestorePoint);
+    bool needsAdmin = IsChecked(g_hub.chkFullShell) || IsChecked(g_hub.chkTiWorkerManual) || IsChecked(g_hub.chkRestorePoint);
     for (const auto& svc : g_services) {
         if (IsChecked(svc.hwndChk)) needsAdmin = true;
     }
@@ -481,18 +482,39 @@ void ApplyToggles() {
     if (fullShell) {
         WriteEmergencyDesktopScript();
         std::wstring shellCmd = L"\"" + GetExePath() + L"\" --shell";
-        if (WriteRegString(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell", shellCmd)) {
-            AppendLog(L"[OK] HKCU Shell set -> ShellBai.exe --shell");
+        bool okMap = WriteRegString(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
+            L"Shell",
+            L"USR:Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+        bool okUsr = WriteRegString(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+            L"Shell",
+            shellCmd);
+        if (okMap && okUsr) {
+            AppendLog(L"[OK] HKCU Shell + IniFileMapping set -> ShellBai.exe --shell");
             MessageBoxW(g_hub.hwnd,
-                L"Settings applied!\n\nCurrent-user (HKCU) shell is now set to ShellBai.exe --shell.\n"
+                L"Settings applied!\n\nPer-user (HKCU) Shell + IniFileMapping are now set to ShellBai.exe --shell.\n"
                 L"Emergency_Restore_Windows.bat was saved to your Desktop.\n"
                 L"You can also run 'ShellBai.exe --panic' from Task Manager anytime.\n\n"
-                L"Sign out and sign back in to switch to ShellBai.",
+                L"Sign out and sign back in to switch cleanly to ShellBai.",
                 L"ShellBai Hub", MB_ICONINFORMATION | MB_OK);
+        } else {
+            AppendLog(L"[ERROR] Failed to write Shell or IniFileMapping registry keys.");
         }
     } else {
         DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
-        AppendLog(L"[OK] HKCU Shell override cleared (stock explorer.exe active).");
+        WriteRegString(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
+            L"Shell",
+            L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+        AppendLog(L"[OK] HKCU Shell & IniFileMapping restored to stock explorer.exe.");
+    }
+
+    if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
+        PostMessageW(bar, WM_SHELLBAI_IPC, IPC_RELOAD_CONFIG, 0);
     }
 
     LoadCurrentSettingsIntoUI();
@@ -872,6 +894,7 @@ void RunPanicRestore(bool silent) {
     }
 
     DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
+    WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot", L"Shell", L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
     WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell", L"explorer.exe");
 
     for (const auto& svc : g_services) {

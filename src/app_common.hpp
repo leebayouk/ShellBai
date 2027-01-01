@@ -6,7 +6,7 @@
 #include <string>
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.1"
+#define SHELLBAI_VERSION_W L"1.0.2"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -24,7 +24,8 @@ enum ShellBaiIpcCmd : WPARAM {
     IPC_OPEN_HUB = 1,
     IPC_OPEN_SHELL = 2,
     IPC_OPEN_EXPLORER = 3,
-    IPC_OPEN_REG = 4
+    IPC_OPEN_REG = 4,
+    IPC_RELOAD_CONFIG = 5
 };
 
 inline HMENU ToMenuId(int id) {
