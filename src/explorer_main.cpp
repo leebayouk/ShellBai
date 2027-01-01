@@ -1,4 +1,4 @@
-// ExplorerBai - Lightweight Win10 File Explorer (Virtual ListView + Shell Clipboard + DragDrop)
+// ExplorerBai - Lightweight Win10 File Explorer (Virtual ListView + Tabs + Shell Ops)
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
@@ -19,7 +19,10 @@
 namespace fs = std::filesystem;
 
 enum ControlId : int {
-    ID_BTN_BACK = 1001,
+    ID_TAB_BAR = 1000,
+    ID_BTN_NEW_TAB,
+    ID_BTN_CLOSE_TAB,
+    ID_BTN_BACK,
     ID_BTN_FORWARD,
     ID_BTN_UP,
     ID_BTN_REFRESH,
@@ -29,13 +32,17 @@ enum ControlId : int {
     ID_LIST_FILES,
     ID_STATUSBAR,
 
-    IDM_FILE_NEW_FOLDER = 2001,
+    IDM_FILE_NEW_TAB = 2001,
+    IDM_FILE_CLOSE_TAB,
+    IDM_FILE_NEW_FOLDER,
     IDM_FILE_OPEN,
     IDM_FILE_CUT,
     IDM_FILE_COPY,
     IDM_FILE_PASTE,
     IDM_FILE_RENAME,
     IDM_FILE_DELETE,
+    IDM_FILE_OPEN_TERMINAL,
+    IDM_FILE_FOLDER_SIZE,
     IDM_FILE_PROPERTIES,
     IDM_FILE_COPY_PATH,
     IDM_FILE_EXIT,
@@ -62,8 +69,17 @@ struct CachedIconType {
     std::wstring typeName;
 };
 
+struct ExplorerTab {
+    std::wstring currentPath;
+    std::vector<std::wstring> history;
+    int historyIndex = -1;
+};
+
 struct AppState {
     HWND hwndMain = nullptr;
+    HWND hwndTab = nullptr;
+    HWND hwndNewTab = nullptr;
+    HWND hwndCloseTab = nullptr;
     HWND hwndBack = nullptr;
     HWND hwndForward = nullptr;
     HWND hwndUp = nullptr;
@@ -76,6 +92,9 @@ struct AppState {
 
     HFONT hFont = nullptr;
     HIMAGELIST hSysImageList = nullptr;
+
+    std::vector<ExplorerTab> tabs;
+    int activeTab = 0;
 
     std::wstring currentPath;
     std::wstring searchFilter;
@@ -127,6 +146,29 @@ static std::wstring FormatSize(uint64_t bytes) {
     }
     if (StrFormatByteSizeW(static_cast<DWORD>(bytes), buf, 64)) return buf;
     return L"";
+}
+
+static std::wstring TabLabelForPath(const std::wstring& path) {
+    fs::path p(path);
+    std::wstring name = p.filename().wstring();
+    if (name.empty()) name = path;
+    if (name.size() > 18) name = name.substr(0, 16) + L"..";
+    return name;
+}
+
+static void SyncCurrentTabState() {
+    if (g_app.activeTab >= 0 && static_cast<size_t>(g_app.activeTab) < g_app.tabs.size()) {
+        auto& t = g_app.tabs[static_cast<size_t>(g_app.activeTab)];
+        t.currentPath = g_app.currentPath;
+        t.history = g_app.history;
+        t.historyIndex = g_app.historyIndex;
+
+        std::wstring lbl = TabLabelForPath(g_app.currentPath);
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = const_cast<wchar_t*>(lbl.c_str());
+        TabCtrl_SetItem(g_app.hwndTab, g_app.activeTab, &item);
+    }
 }
 
 static void EnsureEntryShellInfo(FileEntry& entry) {
@@ -186,10 +228,7 @@ static void UpdateStatusBar() {
         while ((idx = ListView_GetNextItem(g_app.hwndList, idx, LVNI_SELECTED)) != -1) {
             if (idx >= 0 && static_cast<size_t>(idx) < g_app.visibleIndices.size()) {
                 const auto& e = g_app.allEntries[g_app.visibleIndices[static_cast<size_t>(idx)]];
-                if (!e.isDir) {
-                    totalSelBytes += e.sizeBytes;
-                    hasFile = true;
-                }
+                if (!e.isDir) { totalSelBytes += e.sizeBytes; hasFile = true; }
             }
         }
         if (hasFile) part2 = FormatSize(totalSelBytes);
@@ -300,11 +339,56 @@ static bool LoadDirectory(const std::wstring& path, bool recordHistory = true) {
         }
     }
 
+    SyncCurrentTabState();
     ListView_SetItemState(g_app.hwndList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
     ApplyFilterAndSort();
     UpdateNavButtons();
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     return true;
+}
+
+static void AddNewTab(const std::wstring& initialPath) {
+    SyncCurrentTabState();
+    ExplorerTab t;
+    t.currentPath = initialPath;
+    t.history.push_back(initialPath);
+    t.historyIndex = 0;
+    g_app.tabs.push_back(t);
+
+    std::wstring lbl = TabLabelForPath(initialPath);
+    TCITEMW item{};
+    item.mask = TCIF_TEXT;
+    item.pszText = const_cast<wchar_t*>(lbl.c_str());
+    int idx = static_cast<int>(g_app.tabs.size()) - 1;
+    TabCtrl_InsertItem(g_app.hwndTab, idx, &item);
+    TabCtrl_SetCurSel(g_app.hwndTab, idx);
+
+    g_app.activeTab = idx;
+    g_app.history = t.history;
+    g_app.historyIndex = t.historyIndex;
+    LoadDirectory(initialPath, false);
+}
+
+static void SwitchToTab(int idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= g_app.tabs.size() || idx == g_app.activeTab) return;
+    SyncCurrentTabState();
+    g_app.activeTab = idx;
+    const auto& t = g_app.tabs[static_cast<size_t>(idx)];
+    g_app.history = t.history;
+    g_app.historyIndex = t.historyIndex;
+    LoadDirectory(t.currentPath, false);
+}
+
+static void CloseCurrentTab() {
+    if (g_app.tabs.size() <= 1) return;
+    int removeIdx = g_app.activeTab;
+    g_app.tabs.erase(g_app.tabs.begin() + removeIdx);
+    TabCtrl_DeleteItem(g_app.hwndTab, removeIdx);
+
+    int nextIdx = std::min(removeIdx, static_cast<int>(g_app.tabs.size()) - 1);
+    g_app.activeTab = -1;
+    TabCtrl_SetCurSel(g_app.hwndTab, nextIdx);
+    SwitchToTab(nextIdx);
 }
 
 static std::vector<std::wstring> GetSelectedPaths() {
@@ -326,17 +410,13 @@ static void CopyOrCutSelectedToClipboard(bool isCut) {
     if (paths.empty()) return;
 
     std::wstring doubleNull;
-    for (const auto& p : paths) {
-        doubleNull += p;
-        doubleNull.push_back(L'\0');
-    }
+    for (const auto& p : paths) { doubleNull += p; doubleNull.push_back(L'\0'); }
     doubleNull.push_back(L'\0');
 
     size_t dropBytes = sizeof(DROPFILES) + doubleNull.size() * sizeof(wchar_t);
     HGLOBAL hDrop = GlobalAlloc(GHND | GMEM_SHARE, dropBytes);
     if (!hDrop) return;
-    auto* df = static_cast<DROPFILES*>(GlobalLock(hDrop));
-    if (df) {
+    if (auto* df = static_cast<DROPFILES*>(GlobalLock(hDrop))) {
         df->pFiles = sizeof(DROPFILES);
         df->fWide = TRUE;
         memcpy(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES), doubleNull.data(), doubleNull.size() * sizeof(wchar_t));
@@ -346,8 +426,7 @@ static void CopyOrCutSelectedToClipboard(bool isCut) {
     UINT cfEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
     HGLOBAL hEffect = GlobalAlloc(GHND | GMEM_SHARE, sizeof(DWORD));
     if (hEffect) {
-        auto* eff = static_cast<DWORD*>(GlobalLock(hEffect));
-        if (eff) {
+        if (auto* eff = static_cast<DWORD*>(GlobalLock(hEffect))) {
             *eff = isCut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
             GlobalUnlock(hEffect);
         }
@@ -387,69 +466,68 @@ static void ExecuteDropIntoCurrentFolder(HDROP hDrop, bool isMove) {
     op.pFrom = srcList.c_str();
     op.pTo = dst.c_str();
     op.fFlags = FOF_ALLOWUNDO;
-    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
-        LoadDirectory(g_app.currentPath, false);
-    }
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) LoadDirectory(g_app.currentPath, false);
 }
 
 static void PasteFromClipboard() {
     if (!OpenClipboard(g_app.hwndMain)) return;
     HANDLE hDrop = GetClipboardData(CF_HDROP);
-    if (!hDrop) {
-        CloseClipboard();
-        return;
-    }
+    if (!hDrop) { CloseClipboard(); return; }
 
     UINT cfEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
     DWORD dropEffect = DROPEFFECT_COPY;
-    HANDLE hEffect = GetClipboardData(cfEffect);
-    if (hEffect) {
-        auto* eff = static_cast<const DWORD*>(GlobalLock(hEffect));
-        if (eff) {
+    if (HANDLE hEffect = GetClipboardData(cfEffect)) {
+        if (auto* eff = static_cast<const DWORD*>(GlobalLock(hEffect))) {
             dropEffect = *eff;
             GlobalUnlock(hEffect);
         }
     }
-
     ExecuteDropIntoCurrentFolder(static_cast<HDROP>(hDrop), (dropEffect & DROPEFFECT_MOVE) != 0);
     CloseClipboard();
 }
 
-static bool PromptInputDialog(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& value) {
-    struct PromptData {
-        std::wstring text;
-        bool accepted = false;
-        HWND hEdit = nullptr;
-    } data;
-    data.text = value;
+static void CalculateFolderSizeOnDemand() {
+    auto paths = GetSelectedPaths();
+    fs::path target = paths.empty() ? fs::path(g_app.currentPath) : fs::path(paths.front());
+    uint64_t totalBytes = 0;
+    uint64_t fileCount = 0;
+    std::error_code ec;
 
+    if (fs::is_directory(target, ec)) {
+        for (auto it = fs::recursive_directory_iterator(target, fs::directory_options::skip_permission_denied, ec);
+             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_regular_file(ec)) {
+                totalBytes += it->file_size(ec);
+                ++fileCount;
+            }
+        }
+    } else if (fs::is_regular_file(target, ec)) {
+        totalBytes = fs::file_size(target, ec);
+        fileCount = 1;
+    }
+
+    std::wstring msg = L"Path: " + target.wstring() + L"\nFiles: " + std::to_wstring(fileCount) + L"\nTotal Size: " + FormatSize(totalBytes);
+    MessageBoxW(g_app.hwndMain, msg.c_str(), L"Folder Size - ExplorerBai", MB_ICONINFORMATION | MB_OK);
+}
+
+static bool PromptInputDialog(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& value) {
+    struct PromptData { std::wstring text; bool accepted = false; HWND hEdit = nullptr; } data{value, false, nullptr};
     const wchar_t* clsName = L"ExplorerBaiPromptDlg";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
         auto* d = reinterpret_cast<PromptData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        switch (msg) {
-            case WM_CREATE:
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
-                return 0;
-            case WM_COMMAND:
-                if (LOWORD(wp) == IDOK && d) {
-                    int len = GetWindowTextLengthW(d->hEdit);
-                    d->text.resize(static_cast<size_t>(len));
-                    if (len > 0) GetWindowTextW(d->hEdit, d->text.data(), len + 1);
-                    d->accepted = true;
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                if (LOWORD(wp) == IDCANCEL) {
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                break;
-            case WM_CLOSE:
-                DestroyWindow(hwnd);
-                return 0;
+        if (msg == WM_CREATE) { SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams)); return 0; }
+        if (msg == WM_COMMAND) {
+            if (LOWORD(wp) == IDOK && d) {
+                int len = GetWindowTextLengthW(d->hEdit);
+                d->text.resize(static_cast<size_t>(len));
+                if (len > 0) GetWindowTextW(d->hEdit, d->text.data(), len + 1);
+                d->accepted = true; DestroyWindow(hwnd); return 0;
+            }
+            if (LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
         }
+        if (msg == WM_CLOSE) { DestroyWindow(hwnd); return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -458,12 +536,9 @@ static bool PromptInputDialog(HWND parent, const wchar_t* title, const wchar_t* 
     wc.lpszClassName = clsName;
     RegisterClassExW(&wc);
 
-    RECT pr{};
-    GetWindowRect(parent, &pr);
-    int w = 380, h = 145;
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, clsName, title,
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        pr.left + (pr.right - pr.left - w) / 2, pr.top + (pr.bottom - pr.top - h) / 2, w, h,
+    RECT pr{}; GetWindowRect(parent, &pr);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, clsName, title, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        pr.left + (pr.right - pr.left - 380) / 2, pr.top + (pr.bottom - pr.top - 145) / 2, 380, 145,
         parent, nullptr, wc.hInstance, &data);
     if (!dlg) return false;
 
@@ -484,7 +559,6 @@ static bool PromptInputDialog(HWND parent, const wchar_t* title, const wchar_t* 
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
     if (data.accepted) { value = data.text; return true; }
@@ -542,9 +616,7 @@ static void DeleteSelectedItems() {
     op.wFunc = FO_DELETE;
     op.pFrom = doubleNull.c_str();
     op.fFlags = FOF_ALLOWUNDO;
-    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
-        LoadDirectory(g_app.currentPath, false);
-    }
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) LoadDirectory(g_app.currentPath, false);
 }
 
 static void ShowSelectedProperties() {
@@ -566,10 +638,8 @@ static void CopySelectedPathToClipboard() {
     if (OpenClipboard(g_app.hwndMain)) {
         EmptyClipboard();
         size_t bytes = (full.size() + 1) * sizeof(wchar_t);
-        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (hMem) {
-            void* ptr = GlobalLock(hMem);
-            if (ptr) { memcpy(ptr, full.c_str(), bytes); GlobalUnlock(hMem); SetClipboardData(CF_UNICODETEXT, hMem); }
+        if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            if (void* ptr = GlobalLock(hMem)) { memcpy(ptr, full.c_str(), bytes); GlobalUnlock(hMem); SetClipboardData(CF_UNICODETEXT, hMem); }
         }
         CloseClipboard();
     }
@@ -593,8 +663,7 @@ static HTREEITEM InsertTreeNode(HTREEITEM parent, const std::wstring& label, con
     HTREEITEM item = TreeView_InsertItem(g_app.hwndTree, &tvis);
     if (item && hasDummyChild) {
         TVINSERTSTRUCTW dummy{};
-        dummy.hParent = item;
-        dummy.hInsertAfter = TVI_LAST;
+        dummy.hParent = item; dummy.hInsertAfter = TVI_LAST;
         dummy.item.mask = TVIF_TEXT | TVIF_PARAM;
         dummy.item.pszText = const_cast<wchar_t*>(L"");
         dummy.item.lParam = 0;
@@ -674,7 +743,12 @@ static void PopulateNavigationTree() {
 
 static void LayoutControls(int width, int height) {
     if (width <= 0 || height <= 0) return;
-    const int barY = 6, barH = 26, btnW = 28, gap = 4, statusH = 24, splitterW = 5;
+    const int tabH = 26, barY = tabH + 6, barH = 26, btnW = 28, gap = 4, statusH = 24, splitterW = 5;
+
+    MoveWindow(g_app.hwndTab, 4, 2, std::max(100, width - 68), tabH, TRUE);
+    MoveWindow(g_app.hwndNewTab, width - 60, 2, 26, tabH - 2, TRUE);
+    MoveWindow(g_app.hwndCloseTab, width - 30, 2, 26, tabH - 2, TRUE);
+
     int x = 6;
     MoveWindow(g_app.hwndBack, x, barY, btnW, barH, TRUE); x += btnW + gap;
     MoveWindow(g_app.hwndForward, x, barY, btnW, barH, TRUE); x += btnW + gap;
@@ -703,10 +777,7 @@ static LRESULT CALLBACK AddressEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         int len = GetWindowTextLengthW(hwnd);
         std::wstring text(static_cast<size_t>(len), L'\0');
-        if (len > 0) {
-            GetWindowTextW(hwnd, text.data(), len + 1);
-            LoadDirectory(text, true);
-        }
+        if (len > 0) { GetWindowTextW(hwnd, text.data(), len + 1); LoadDirectory(text, true); }
         SetFocus(g_app.hwndList);
         return 0;
     }
@@ -725,8 +796,13 @@ static LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static HMENU BuildMainMenu() {
     HMENU bar = CreateMenu();
     HMENU fileMenu = CreatePopupMenu();
+    AppendMenuW(fileMenu, MF_STRING, IDM_FILE_NEW_TAB, L"New &Tab\tCtrl+T");
+    AppendMenuW(fileMenu, MF_STRING, IDM_FILE_CLOSE_TAB, L"&Close Tab\tCtrl+W");
+    AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, IDM_FILE_NEW_FOLDER, L"&New Folder\tCtrl+Shift+N");
     AppendMenuW(fileMenu, MF_STRING, IDM_FILE_OPEN, L"&Open\tEnter");
+    AppendMenuW(fileMenu, MF_STRING, IDM_FILE_OPEN_TERMINAL, L"Open &Terminal Here");
+    AppendMenuW(fileMenu, MF_STRING, IDM_FILE_FOLDER_SIZE, L"Calculate Folder &Size");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, IDM_FILE_CUT, L"Cu&t\tCtrl+X");
     AppendMenuW(fileMenu, MF_STRING, IDM_FILE_COPY, L"&Copy\tCtrl+C");
@@ -755,6 +831,8 @@ static HMENU BuildMainMenu() {
 static void ShowContextMenu(POINT screenPt) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_FILE_OPEN, L"Open");
+    AppendMenuW(menu, MF_STRING, IDM_FILE_OPEN_TERMINAL, L"Open Terminal Here");
+    AppendMenuW(menu, MF_STRING, IDM_FILE_FOLDER_SIZE, L"Calculate Folder Size");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_FILE_CUT, L"Cut");
     AppendMenuW(menu, MF_STRING, IDM_FILE_COPY, L"Copy");
@@ -775,8 +853,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE: {
             g_app.hwndMain = hwnd;
             HINSTANCE hInst = GetModuleHandleW(nullptr);
-            NONCLIENTMETRICSW ncm{};
-            ncm.cbSize = sizeof(ncm);
+            NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
             g_app.hFont = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)
                 ? CreateFontIndirectW(&ncm.lfMessageFont)
                 : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -785,11 +862,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.hSysImageList = reinterpret_cast<HIMAGELIST>(
                 SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON));
 
+            g_app.hwndTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | TCS_FIXEDWIDTH, 0, 0, 0, 0, hwnd, ToMenuId(ID_TAB_BAR), hInst, nullptr);
+            g_app.hwndNewTab = CreateWindowExW(0, L"BUTTON", L"+", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, ToMenuId(ID_BTN_NEW_TAB), hInst, nullptr);
+            g_app.hwndCloseTab = CreateWindowExW(0, L"BUTTON", L"x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, ToMenuId(ID_BTN_CLOSE_TAB), hInst, nullptr);
+
             g_app.hwndBack = CreateWindowExW(0, L"BUTTON", L"<", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, ToMenuId(ID_BTN_BACK), hInst, nullptr);
             g_app.hwndForward = CreateWindowExW(0, L"BUTTON", L">", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, ToMenuId(ID_BTN_FORWARD), hInst, nullptr);
             g_app.hwndUp = CreateWindowExW(0, L"BUTTON", L"^", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, ToMenuId(ID_BTN_UP), hInst, nullptr);
             g_app.hwndRefresh = CreateWindowExW(0, L"BUTTON", L"R", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, ToMenuId(ID_BTN_REFRESH), hInst, nullptr);
             g_app.hwndAddress = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_ADDRESS), hInst, nullptr);
+            SHAutoComplete(g_app.hwndAddress, SHACF_FILESYS_DIRS);
+
             g_app.hwndSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_SEARCH), hInst, nullptr);
             SendMessageW(g_app.hwndSearch, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Search folder..."));
 
@@ -814,30 +897,28 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 {L"Type", 150, LVCFMT_LEFT}, {L"Size", 100, LVCFMT_RIGHT},
             };
             for (int i = 0; i < 4; ++i) {
-                LVCOLUMNW col{};
-                col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-                col.pszText = const_cast<wchar_t*>(cols[i].text);
-                col.cx = cols[i].width;
-                col.fmt = cols[i].fmt;
+                LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+                col.pszText = const_cast<wchar_t*>(cols[i].text); col.cx = cols[i].width; col.fmt = cols[i].fmt;
                 ListView_InsertColumn(g_app.hwndList, i, &col);
             }
 
             g_app.hwndStatus = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                 0, 0, 0, 0, hwnd, ToMenuId(ID_STATUSBAR), hInst, nullptr);
 
-            for (HWND t : {g_app.hwndBack, g_app.hwndForward, g_app.hwndUp, g_app.hwndRefresh, g_app.hwndAddress, g_app.hwndSearch, g_app.hwndTree, g_app.hwndList, g_app.hwndStatus}) {
+            for (HWND t : {g_app.hwndTab, g_app.hwndNewTab, g_app.hwndCloseTab, g_app.hwndBack, g_app.hwndForward, g_app.hwndUp, g_app.hwndRefresh, g_app.hwndAddress, g_app.hwndSearch, g_app.hwndTree, g_app.hwndList, g_app.hwndStatus}) {
                 SendMessageW(t, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFont), TRUE);
             }
 
             DragAcceptFiles(hwnd, TRUE);
             PopulateNavigationTree();
+
+            std::wstring startDir = L"C:\\";
             PWSTR desktop = nullptr;
             if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop) {
-                LoadDirectory(desktop, true);
+                startDir = desktop;
                 CoTaskMemFree(desktop);
-            } else {
-                LoadDirectory(L"C:\\", true);
             }
+            AddNewTab(startDir);
             return 0;
         }
 
@@ -853,7 +934,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
-                if (pt.y > 38 && pt.x >= g_app.splitterX - 2 && pt.x <= g_app.splitterX + 7) {
+                if (pt.y > 64 && pt.x >= g_app.splitterX - 2 && pt.x <= g_app.splitterX + 7) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
@@ -861,10 +942,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_LBUTTONDOWN:
-            if (GET_Y_LPARAM(lp) > 38 && GET_X_LPARAM(lp) >= g_app.splitterX - 2 && GET_X_LPARAM(lp) <= g_app.splitterX + 7) {
-                g_app.draggingSplitter = true;
-                SetCapture(hwnd);
-                return 0;
+            if (GET_Y_LPARAM(lp) > 64 && GET_X_LPARAM(lp) >= g_app.splitterX - 2 && GET_X_LPARAM(lp) <= g_app.splitterX + 7) {
+                g_app.draggingSplitter = true; SetCapture(hwnd); return 0;
             }
             break;
 
@@ -878,11 +957,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_LBUTTONUP:
-            if (g_app.draggingSplitter) {
-                g_app.draggingSplitter = false;
-                ReleaseCapture();
-                return 0;
-            }
+            if (g_app.draggingSplitter) { g_app.draggingSplitter = false; ReleaseCapture(); return 0; }
             break;
 
         case WM_COMMAND: {
@@ -895,6 +970,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             switch (id) {
+                case ID_BTN_NEW_TAB:
+                case IDM_FILE_NEW_TAB: AddNewTab(g_app.currentPath.empty() ? L"C:\\" : g_app.currentPath); return 0;
+                case ID_BTN_CLOSE_TAB:
+                case IDM_FILE_CLOSE_TAB: CloseCurrentTab(); return 0;
                 case ID_BTN_BACK:
                     if (g_app.historyIndex > 0) { --g_app.historyIndex; LoadDirectory(g_app.history[static_cast<size_t>(g_app.historyIndex)], false); }
                     return 0;
@@ -918,6 +997,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 case IDM_FILE_NEW_FOLDER: CreateNewFolder(); return 0;
                 case IDM_FILE_OPEN: OpenSelectedItem(); return 0;
+                case IDM_FILE_OPEN_TERMINAL:
+                    ShellExecuteW(hwnd, L"open", L"cmd.exe", nullptr, g_app.currentPath.c_str(), SW_SHOWNORMAL);
+                    return 0;
+                case IDM_FILE_FOLDER_SIZE: CalculateFolderSizeOnDemand(); return 0;
                 case IDM_FILE_CUT: CopyOrCutSelectedToClipboard(true); return 0;
                 case IDM_FILE_COPY: CopyOrCutSelectedToClipboard(false); return 0;
                 case IDM_FILE_PASTE: PasteFromClipboard(); return 0;
@@ -927,7 +1010,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_FILE_PROPERTIES: ShowSelectedProperties(); return 0;
                 case IDM_FILE_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
                 case IDM_HELP_ABOUT:
-                    MessageBoxW(hwnd, L"ExplorerBai v1.0.0\nLightweight Win32 Windows 10 style File Explorer.", L"About ExplorerBai", MB_ICONINFORMATION | MB_OK);
+                    MessageBoxW(hwnd, L"ExplorerBai v1.0.0\nLightweight Win32 Windows 10 style File Explorer with Tabs.", L"About ExplorerBai", MB_ICONINFORMATION | MB_OK);
                     return 0;
             }
             break;
@@ -935,6 +1018,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_NOTIFY: {
             auto* hdr = reinterpret_cast<NMHDR*>(lp);
+            if (hdr->idFrom == ID_TAB_BAR && hdr->code == TCN_SELCHANGE) {
+                SwitchToTab(TabCtrl_GetCurSel(g_app.hwndTab));
+                return 0;
+            }
             if (hdr->idFrom == ID_LIST_FILES) {
                 switch (hdr->code) {
                     case LVN_GETDISPINFOW: {
@@ -1018,7 +1105,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     const wchar_t* clsName = L"ExplorerBaiMainWindow";
@@ -1047,6 +1134,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
             bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
             bool inList = (GetFocus() == g_app.hwndList);
 
+            if (ctrl && msg.wParam == 'T') { AddNewTab(g_app.currentPath.empty() ? L"C:\\" : g_app.currentPath); continue; }
+            if (ctrl && msg.wParam == 'W') { CloseCurrentTab(); continue; }
             if (ctrl && msg.wParam == 'L') { SetFocus(g_app.hwndAddress); SendMessageW(g_app.hwndAddress, EM_SETSEL, 0, -1); continue; }
             if (ctrl && msg.wParam == 'F') { SetFocus(g_app.hwndSearch); SendMessageW(g_app.hwndSearch, EM_SETSEL, 0, -1); continue; }
             if (ctrl && shift && msg.wParam == 'N') { CreateNewFolder(); continue; }

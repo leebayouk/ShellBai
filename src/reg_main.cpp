@@ -83,8 +83,7 @@ static std::wstring FormatRegData(DWORD type, const std::vector<BYTE>& data) {
         if (data.size() < sizeof(wchar_t)) return L"";
         const wchar_t* s = reinterpret_cast<const wchar_t*>(data.data());
         size_t maxChars = data.size() / sizeof(wchar_t);
-        size_t len = wcsnlen(s, maxChars);
-        return std::wstring(s, len);
+        return std::wstring(s, wcsnlen(s, maxChars));
     }
     if (type == REG_DWORD && data.size() >= sizeof(DWORD)) {
         DWORD v = *reinterpret_cast<const DWORD*>(data.data());
@@ -101,10 +100,7 @@ static std::wstring FormatRegData(DWORD type, const std::vector<BYTE>& data) {
     std::wstring hex;
     size_t count = std::min<size_t>(data.size(), 32);
     wchar_t b[8]{};
-    for (size_t i = 0; i < count; ++i) {
-        swprintf_s(b, L"%02x ", data[i]);
-        hex += b;
-    }
+    for (size_t i = 0; i < count; ++i) { swprintf_s(b, L"%02x ", data[i]); hex += b; }
     if (data.size() > 32) hex += L"...";
     return hex;
 }
@@ -116,18 +112,13 @@ static bool PromptRegInput(HWND parent, const wchar_t* title, const wchar_t* lab
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
         auto* p = reinterpret_cast<DlgData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (msg == WM_CREATE) {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
-            return 0;
-        }
+        if (msg == WM_CREATE) { SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams)); return 0; }
         if (msg == WM_COMMAND) {
             if (LOWORD(wp) == IDOK && p) {
                 int len = GetWindowTextLengthW(p->edit);
                 p->text.resize(static_cast<size_t>(len));
                 if (len > 0) GetWindowTextW(p->edit, p->text.data(), len + 1);
-                p->ok = true;
-                DestroyWindow(hwnd);
-                return 0;
+                p->ok = true; DestroyWindow(hwnd); return 0;
             }
             if (LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
         }
@@ -221,8 +212,7 @@ static HTREEITEM InsertRegTreeNode(HTREEITEM parent, const std::wstring& label, 
     HTREEITEM item = TreeView_InsertItem(g_reg.hwndTree, &tvis);
     if (item) {
         TVINSERTSTRUCTW dummy{};
-        dummy.hParent = item;
-        dummy.hInsertAfter = TVI_LAST;
+        dummy.hParent = item; dummy.hInsertAfter = TVI_LAST;
         dummy.item.mask = TVIF_TEXT | TVIF_PARAM;
         dummy.item.pszText = const_cast<wchar_t*>(L"");
         dummy.item.lParam = 0;
@@ -368,9 +358,7 @@ static LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (!PromptRegInput(hwnd, L"New Subkey", L"Subkey name:", name) || name.empty()) return 0;
                     std::wstring target = g_reg.currentSubPath.empty() ? name : (g_reg.currentSubPath + L"\\" + name);
                     HKEY hCreated = nullptr;
-                    if (RegCreateKeyExW(g_reg.currentRoot, target.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hCreated, nullptr) == ERROR_SUCCESS) {
-                        RegCloseKey(hCreated);
-                    }
+                    if (RegCreateKeyExW(g_reg.currentRoot, target.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hCreated, nullptr) == ERROR_SUCCESS) RegCloseKey(hCreated);
                     return 0;
                 }
                 case IDM_REG_NEW_SZ: {
