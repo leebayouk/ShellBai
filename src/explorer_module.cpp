@@ -1192,7 +1192,260 @@ LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(g_exp.origSearchProc, hwnd, msg, wp, lp);
 }
 
+enum class CtxIconKind {
+    Cut, Copy, Paste, Rename, Delete,
+    Open, Extract, Archive, NewFolder, Terminal, FolderSize, CopyPath, Properties
+};
+
+struct CtxQuickBtn {
+    int cmdId;
+    CtxIconKind icon;
+    const wchar_t* tip;
+    RECT rc{};
+};
+
+struct CtxRow {
+    int cmdId = 0; // 0 = separator
+    CtxIconKind icon = CtxIconKind::Open;
+    std::wstring label;
+    std::wstring shortcut;
+    RECT rc{};
+};
+
+struct ExpCtxMenuState {
+    HWND hwnd = nullptr;
+    HWND hwndTip = nullptr;
+    std::vector<CtxQuickBtn> quickBtns;
+    std::vector<CtxRow> rows;
+    int hoverQuick = -1;
+    int hoverRow = -1;
+};
+
+ExpCtxMenuState g_expCtx;
+
+void DrawCtxIcon(Gdiplus::Graphics& g, CtxIconKind kind, float cx, float cy, bool hovered) {
+    Gdiplus::Color col = hovered ? Gdiplus::Color(255, 0, 198, 248) : Gdiplus::Color(255, 214, 224, 238);
+    if (kind == CtxIconKind::Delete) col = hovered ? Gdiplus::Color(255, 248, 96, 108) : Gdiplus::Color(255, 220, 120, 128);
+    else if (kind == CtxIconKind::NewFolder) col = hovered ? Gdiplus::Color(255, 255, 216, 100) : Gdiplus::Color(255, 236, 192, 72);
+    else if (kind == CtxIconKind::Extract || kind == CtxIconKind::Archive) col = hovered ? Gdiplus::Color(255, 198, 132, 255) : Gdiplus::Color(255, 174, 126, 236);
+
+    Gdiplus::Pen pen(col, 1.55f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+
+    switch (kind) {
+        case CtxIconKind::Cut:
+            g.DrawEllipse(&pen, cx - 5.5f, cy + 1.0f, 3.8f, 3.8f);
+            g.DrawEllipse(&pen, cx + 1.7f, cy + 1.0f, 3.8f, 3.8f);
+            g.DrawLine(&pen, cx - 2.6f, cy + 1.4f, cx + 3.8f, cy - 5.2f);
+            g.DrawLine(&pen, cx + 2.6f, cy + 1.4f, cx - 3.8f, cy - 5.2f);
+            break;
+        case CtxIconKind::Copy:
+            g.DrawRectangle(&pen, cx - 2.0f, cy - 5.2f, 7.2f, 8.6f);
+            g.DrawRectangle(&pen, cx - 5.2f, cy - 2.2f, 7.2f, 8.4f);
+            break;
+        case CtxIconKind::Paste:
+            g.DrawRectangle(&pen, cx - 4.8f, cy - 3.6f, 9.6f, 9.6f);
+            g.DrawRectangle(&pen, cx - 2.4f, cy - 5.8f, 4.8f, 2.6f);
+            break;
+        case CtxIconKind::Rename:
+            g.DrawLine(&pen, cx - 4.8f, cy + 4.8f, cx + 3.8f, cy - 3.8f);
+            g.DrawLine(&pen, cx + 1.4f, cy - 5.2f, cx + 5.2f, cy - 1.4f);
+            g.DrawLine(&pen, cx - 5.2f, cy + 5.2f, cx - 2.0f, cy + 4.8f);
+            break;
+        case CtxIconKind::Delete:
+            g.DrawLine(&pen, cx - 5.5f, cy - 3.8f, cx + 5.5f, cy - 3.8f);
+            g.DrawLine(&pen, cx - 2.0f, cy - 5.6f, cx + 2.0f, cy - 5.6f);
+            g.DrawRectangle(&pen, cx - 4.0f, cy - 3.6f, 8.0f, 9.2f);
+            g.DrawLine(&pen, cx - 1.4f, cy - 1.4f, cx - 1.4f, cy + 3.6f);
+            g.DrawLine(&pen, cx + 1.4f, cy - 1.4f, cx + 1.4f, cy + 3.6f);
+            break;
+        case CtxIconKind::Open:
+            g.DrawRectangle(&pen, cx - 5.2f, cy - 4.4f, 10.4f, 8.8f);
+            g.DrawLine(&pen, cx - 1.0f, cy, cx + 3.4f, cy - 3.0f);
+            g.DrawLine(&pen, cx + 0.8f, cy - 3.0f, cx + 3.4f, cy - 3.0f);
+            g.DrawLine(&pen, cx + 3.4f, cy - 3.0f, cx + 3.4f, cy - 0.4f);
+            break;
+        case CtxIconKind::Extract:
+            g.DrawRectangle(&pen, cx - 5.2f, cy - 1.4f, 10.4f, 6.8f);
+            g.DrawLine(&pen, cx, cy + 1.6f, cx, cy - 5.8f);
+            g.DrawLine(&pen, cx - 2.8f, cy - 3.2f, cx, cy - 5.8f);
+            g.DrawLine(&pen, cx + 2.8f, cy - 3.2f, cx, cy - 5.8f);
+            break;
+        case CtxIconKind::Archive:
+            g.DrawRectangle(&pen, cx - 5.2f, cy - 5.2f, 10.4f, 10.4f);
+            g.DrawLine(&pen, cx, cy - 5.0f, cx, cy + 5.0f);
+            g.DrawLine(&pen, cx - 2.2f, cy - 1.6f, cx + 2.2f, cy - 1.6f);
+            g.DrawLine(&pen, cx - 2.2f, cy + 1.8f, cx + 2.2f, cy + 1.8f);
+            break;
+        case CtxIconKind::NewFolder:
+            g.DrawRectangle(&pen, cx - 5.6f, cy - 3.2f, 11.2f, 8.2f);
+            g.DrawLine(&pen, cx - 5.6f, cy - 3.2f, cx - 4.4f, cy - 5.2f);
+            g.DrawLine(&pen, cx - 4.4f, cy - 5.2f, cx - 0.6f, cy - 5.2f);
+            g.DrawLine(&pen, cx - 0.6f, cy - 5.2f, cx + 0.6f, cy - 3.2f);
+            break;
+        case CtxIconKind::Terminal:
+            g.DrawRectangle(&pen, cx - 5.6f, cy - 4.4f, 11.2f, 8.8f);
+            g.DrawLine(&pen, cx - 3.4f, cy - 2.0f, cx - 1.0f, cy);
+            g.DrawLine(&pen, cx - 1.0f, cy, cx - 3.4f, cy + 2.0f);
+            g.DrawLine(&pen, cx + 0.6f, cy + 2.0f, cx + 3.6f, cy + 2.0f);
+            break;
+        case CtxIconKind::FolderSize:
+            g.DrawEllipse(&pen, cx - 5.2f, cy - 5.2f, 10.4f, 10.4f);
+            g.DrawLine(&pen, cx, cy, cx, cy - 4.8f);
+            g.DrawLine(&pen, cx, cy, cx + 4.4f, cy + 1.4f);
+            break;
+        case CtxIconKind::CopyPath:
+            g.DrawRectangle(&pen, cx - 5.4f, cy - 2.2f, 5.6f, 4.4f);
+            g.DrawRectangle(&pen, cx - 0.2f, cy - 2.2f, 5.6f, 4.4f);
+            break;
+        case CtxIconKind::Properties:
+            g.DrawEllipse(&pen, cx - 5.2f, cy - 5.2f, 10.4f, 10.4f);
+            g.DrawLine(&pen, cx, cy - 0.6f, cx, cy + 3.0f);
+            g.DrawLine(&pen, cx, cy - 2.8f, cx, cy - 2.4f);
+            break;
+    }
+}
+
+void CloseExplorerContextMenu() {
+    if (g_expCtx.hwndTip && IsWindow(g_expCtx.hwndTip)) { DestroyWindow(g_expCtx.hwndTip); g_expCtx.hwndTip = nullptr; }
+    if (g_expCtx.hwnd && IsWindow(g_expCtx.hwnd)) { DestroyWindow(g_expCtx.hwnd); g_expCtx.hwnd = nullptr; }
+    g_expCtx.quickBtns.clear();
+    g_expCtx.rows.clear();
+    g_expCtx.hoverQuick = -1;
+    g_expCtx.hoverRow = -1;
+}
+
+LRESULT CALLBACK ExplorerCtxMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            int w = rc.right, h = rc.bottom;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+            HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+            HBRUSH bg = CreateSolidBrush(RGB(22, 26, 35));
+            FillRect(mem, &rc, bg);
+            DeleteObject(bg);
+
+            SetBkMode(mem, TRANSPARENT);
+            SelectObject(mem, g_exp.hSmallFont);
+
+            {
+                Gdiplus::Graphics g(mem);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+                // Top Quick-Action Icon Strip (Cut, Copy, Paste, Rename, Delete)
+                for (size_t i = 0; i < g_expCtx.quickBtns.size(); ++i) {
+                    const auto& q = g_expCtx.quickBtns[i];
+                    bool hov = (static_cast<int>(i) == g_expCtx.hoverQuick);
+                    if (hov) {
+                        HBRUSH hb = CreateSolidBrush(COL_SURFACE_HOVER);
+                        HPEN hp = CreatePen(PS_SOLID, 1, COL_BORDER);
+                        HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
+                        RoundRect(mem, q.rc.left, q.rc.top, q.rc.right, q.rc.bottom, 6, 6);
+                        SelectObject(mem, ob); SelectObject(mem, op);
+                        DeleteObject(hb); DeleteObject(hp);
+                    }
+                    DrawCtxIcon(g, q.icon, (q.rc.left + q.rc.right) * 0.5f, (q.rc.top + q.rc.bottom) * 0.5f, hov);
+                }
+
+                // Divider below quick strip
+                HPEN sepPen = CreatePen(PS_SOLID, 1, COL_BORDER);
+                HGDIOBJ osp = SelectObject(mem, sepPen);
+                MoveToEx(mem, 8, 40, nullptr); LineTo(mem, w - 8, 40);
+
+                // Compact Icon Rows
+                for (size_t i = 0; i < g_expCtx.rows.size(); ++i) {
+                    const auto& r = g_expCtx.rows[i];
+                    if (r.cmdId == 0) {
+                        int my = (r.rc.top + r.rc.bottom) / 2;
+                        MoveToEx(mem, 10, my, nullptr); LineTo(mem, w - 10, my);
+                        continue;
+                    }
+                    bool hov = (static_cast<int>(i) == g_expCtx.hoverRow);
+                    if (hov) {
+                        HBRUSH hb = CreateSolidBrush(COL_SURFACE_HOVER);
+                        HPEN hp = CreatePen(PS_SOLID, 1, COL_BORDER);
+                        HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
+                        RoundRect(mem, r.rc.left, r.rc.top, r.rc.right, r.rc.bottom, 6, 6);
+                        SelectObject(mem, ob); SelectObject(mem, op);
+                        DeleteObject(hb); DeleteObject(hp);
+                    }
+                    DrawCtxIcon(g, r.icon, static_cast<float>(r.rc.left + 15), (r.rc.top + r.rc.bottom) * 0.5f, hov);
+                    SetTextColor(mem, hov ? RGB(255, 255, 255) : COL_TEXT);
+                    RECT lblRc{r.rc.left + 30, r.rc.top, r.rc.right - (r.shortcut.empty() ? 8 : 66), r.rc.bottom};
+                    DrawTextW(mem, r.label.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (!r.shortcut.empty()) {
+                        SetTextColor(mem, COL_MUTED);
+                        RECT scRc{r.rc.right - 64, r.rc.top, r.rc.right - 8, r.rc.bottom};
+                        DrawTextW(mem, r.shortcut.c_str(), -1, &scRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
+                }
+                SelectObject(mem, osp);
+                DeleteObject(sepPen);
+            }
+
+            HPEN border = CreatePen(PS_SOLID, 1, RGB(58, 70, 92));
+            HGDIOBJ op = SelectObject(mem, border), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            Rectangle(mem, 0, 0, w, h);
+            SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(border);
+
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int hq = -1, hr = -1;
+            for (size_t i = 0; i < g_expCtx.quickBtns.size(); ++i) if (PtInRect(&g_expCtx.quickBtns[i].rc, pt)) { hq = static_cast<int>(i); break; }
+            for (size_t i = 0; i < g_expCtx.rows.size(); ++i) if (g_expCtx.rows[i].cmdId != 0 && PtInRect(&g_expCtx.rows[i].rc, pt)) { hr = static_cast<int>(i); break; }
+            if (hq != g_expCtx.hoverQuick || hr != g_expCtx.hoverRow) {
+                g_expCtx.hoverQuick = hq; g_expCtx.hoverRow = hr;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tme);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_expCtx.hoverQuick != -1 || g_expCtx.hoverRow != -1) {
+                g_expCtx.hoverQuick = -1; g_expCtx.hoverRow = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int chosenCmd = 0;
+            for (const auto& q : g_expCtx.quickBtns) if (PtInRect(&q.rc, pt)) { chosenCmd = q.cmdId; break; }
+            if (!chosenCmd) {
+                for (const auto& r : g_expCtx.rows) if (r.cmdId != 0 && PtInRect(&r.rc, pt)) { chosenCmd = r.cmdId; break; }
+            }
+            CloseExplorerContextMenu();
+            if (chosenCmd && g_exp.hwndMain) PostMessageW(g_exp.hwndMain, WM_COMMAND, static_cast<WPARAM>(chosenCmd), 0);
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) { CloseExplorerContextMenu(); return 0; }
+            break;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) { CloseExplorerContextMenu(); return 0; }
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 void ShowContextMenu(POINT screenPt) {
+    CloseExplorerContextMenu();
+
     auto selPaths = GetSelectedPaths();
     bool hasWinRar = !FindWinRarExe().empty();
     bool isSingleArchive = false;
@@ -1205,40 +1458,95 @@ void ShowContextMenu(POINT screenPt) {
         }
     }
 
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, IDM_FILE_OPEN, L"Open");
+    const int menuW = 224;
+    const int btnW = (menuW - 16 - 16) / 5; // 5 quick-action icon buttons across top
+    int qx = 8;
+    const struct { int id; CtxIconKind ic; const wchar_t* tip; } qdefs[5] = {
+        {IDM_FILE_CUT,    CtxIconKind::Cut,    L"Cut (Ctrl+X)"},
+        {IDM_FILE_COPY,   CtxIconKind::Copy,   L"Copy (Ctrl+C)"},
+        {IDM_FILE_PASTE,  CtxIconKind::Paste,  L"Paste (Ctrl+V)"},
+        {IDM_FILE_RENAME, CtxIconKind::Rename, L"Rename (F2)"},
+        {IDM_FILE_DELETE, CtxIconKind::Delete, L"Delete (Del)"},
+    };
+    for (const auto& q : qdefs) {
+        g_expCtx.quickBtns.push_back(CtxQuickBtn{q.id, q.ic, q.tip, {qx, 6, qx + btnW, 35}});
+        qx += btnW + 4;
+    }
+
+    int y = 45;
+    auto addRow = [&](int id, CtxIconKind ic, const std::wstring& lbl, const std::wstring& sc = L"") {
+        g_expCtx.rows.push_back(CtxRow{id, ic, lbl, sc, {6, y, menuW - 6, y + 25}});
+        y += 26;
+    };
+    auto addSep = [&]() {
+        g_expCtx.rows.push_back(CtxRow{0, CtxIconKind::Open, L"", L"", {6, y, menuW - 6, y + 7}});
+        y += 8;
+    };
+
+    if (!selPaths.empty()) addRow(IDM_FILE_OPEN, CtxIconKind::Open, L"Open", L"Enter");
 
     if (isSingleArchive) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        std::wstring lblSub = L"Extract to \"" + archiveStem + L"\\\"";
-        AppendMenuW(menu, MF_STRING, IDM_ARC_EXTRACT_HERE, hasWinRar ? L"Extract Here (WinRAR)" : L"Extract Here");
-        AppendMenuW(menu, MF_STRING, IDM_ARC_EXTRACT_FOLDER, lblSub.c_str());
-        if (hasWinRar) AppendMenuW(menu, MF_STRING, IDM_ARC_OPEN_WINRAR, L"Open with WinRAR");
-    }
-    if (!selPaths.empty()) {
-        if (!isSingleArchive) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        std::wstring base = (selPaths.size() == 1) ? fs::path(selPaths.front()).stem().wstring() : fs::path(g_exp.currentPath).filename().wstring();
-        if (base.empty()) base = L"Archive";
-        AppendMenuW(menu, MF_STRING, IDM_ARC_ADD_ZIP, (L"Add to \"" + base + L".zip\"").c_str());
-        if (hasWinRar) AppendMenuW(menu, MF_STRING, IDM_ARC_ADD_RAR, (L"Add to \"" + base + L".rar\" (WinRAR)").c_str());
+        addSep();
+        addRow(IDM_ARC_EXTRACT_HERE, CtxIconKind::Extract, hasWinRar ? L"Extract Here (WinRAR)" : L"Extract Here");
+        addRow(IDM_ARC_EXTRACT_FOLDER, CtxIconKind::Extract, L"Extract to \"" + archiveStem + L"\\\"");
+        if (hasWinRar) addRow(IDM_ARC_OPEN_WINRAR, CtxIconKind::Archive, L"Open in WinRAR");
+    } else if (!selPaths.empty()) {
+        addSep();
+        addRow(IDM_ARC_ADD_ZIP, CtxIconKind::Archive, L"Compress to ZIP");
+        if (hasWinRar) addRow(IDM_ARC_ADD_RAR, CtxIconKind::Archive, L"Compress to RAR");
     }
 
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_FILE_OPEN_TERMINAL, L"Open Terminal Here");
-    AppendMenuW(menu, MF_STRING, IDM_FILE_FOLDER_SIZE, L"Calculate Folder Size");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_FILE_CUT, L"Cut\tCtrl+X");
-    AppendMenuW(menu, MF_STRING, IDM_FILE_COPY, L"Copy\tCtrl+C");
-    AppendMenuW(menu, MF_STRING, IDM_FILE_PASTE, L"Paste\tCtrl+V");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_FILE_NEW_FOLDER, L"New Folder\tCtrl+Shift+N");
-    AppendMenuW(menu, MF_STRING, IDM_FILE_RENAME, L"Rename\tF2");
-    AppendMenuW(menu, MF_STRING, IDM_FILE_DELETE, L"Delete\tDel");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_FILE_COPY_PATH, L"Copy path");
-    AppendMenuW(menu, MF_STRING, IDM_FILE_PROPERTIES, L"Properties\tAlt+Enter");
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, g_exp.hwndMain, nullptr);
-    DestroyMenu(menu);
+    addSep();
+    addRow(IDM_FILE_NEW_FOLDER, CtxIconKind::NewFolder, L"New Folder", L"Ctrl+Shift+N");
+    addRow(IDM_FILE_OPEN_TERMINAL, CtxIconKind::Terminal, L"Terminal Here");
+    addRow(IDM_FILE_FOLDER_SIZE, CtxIconKind::FolderSize, L"Folder Size");
+    addSep();
+    addRow(IDM_FILE_COPY_PATH, CtxIconKind::CopyPath, L"Copy Path");
+    addRow(IDM_FILE_PROPERTIES, CtxIconKind::Properties, L"Properties", L"Alt+Enter");
+
+    int menuH = y + 6;
+
+    // Clamp to current monitor bounds so menu never goes off-screen
+    HMONITOR hMon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    int x = screenPt.x, topY = screenPt.y;
+    if (GetMonitorInfoW(hMon, &mi)) {
+        if (x + menuW > mi.rcWork.right) x = mi.rcWork.right - menuW;
+        if (topY + menuH > mi.rcWork.bottom) topY = mi.rcWork.bottom - menuH;
+        x = std::max<int>(static_cast<int>(mi.rcWork.left), x);
+        topY = std::max<int>(static_cast<int>(mi.rcWork.top), topY);
+    }
+
+    static bool regCtx = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!regCtx) {
+        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = ExplorerCtxMenuProc; wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"ExplorerBaiCtxMenu";
+        RegisterClassExW(&wc);
+        regCtx = true;
+    }
+
+    g_expCtx.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"ExplorerBaiCtxMenu", L"",
+        WS_POPUP | WS_VISIBLE, x, topY, menuW, menuH, g_exp.hwndMain, nullptr, hInst, nullptr);
+    if (g_expCtx.hwnd) {
+        ApplyDarkModeToWindow(g_expCtx.hwnd);
+        DWORD corner = 2; DwmSetWindowAttribute(g_expCtx.hwnd, 33, &corner, sizeof(corner));
+
+        g_expCtx.hwndTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+            WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+            g_expCtx.hwnd, nullptr, hInst, nullptr);
+        if (g_expCtx.hwndTip) {
+            SetWindowPos(g_expCtx.hwndTip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            for (size_t i = 0; i < g_expCtx.quickBtns.size(); ++i) {
+                TOOLINFOW ti{sizeof(ti)};
+                ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_expCtx.hwnd; ti.uId = static_cast<UINT_PTR>(i + 1);
+                ti.rect = g_expCtx.quickBtns[i].rc; ti.lpszText = const_cast<wchar_t*>(g_expCtx.quickBtns[i].tip);
+                SendMessageW(g_expCtx.hwndTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            }
+        }
+        SetForegroundWindow(g_expCtx.hwnd);
+        SetFocus(g_expCtx.hwnd);
+    }
 }
 
 LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1534,6 +1842,7 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_exp.hSmallFont && g_exp.hSmallFont != g_exp.hFont) { DeleteObject(g_exp.hSmallFont); g_exp.hSmallFont = nullptr; }
             if (g_exp.hBgBrush) { DeleteObject(g_exp.hBgBrush); g_exp.hBgBrush = nullptr; }
             if (g_exp.hEditBrush) { DeleteObject(g_exp.hEditBrush); g_exp.hEditBrush = nullptr; }
+            CloseExplorerContextMenu();
             ClearImagePreview();
             if (g_exp.gdiplusToken) { Gdiplus::GdiplusShutdown(g_exp.gdiplusToken); g_exp.gdiplusToken = 0; }
             g_exp.allEntries.clear(); g_exp.allEntries.shrink_to_fit();

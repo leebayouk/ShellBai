@@ -8,6 +8,7 @@
 #include <shlwapi.h>
 #include <uxtheme.h>
 #include <tlhelp32.h>
+#include <winsafer.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -23,7 +24,7 @@ namespace {
 
 constexpr UINT TIMER_RAM_ID = 1;
 constexpr int HUB_W = 780;
-constexpr int HUB_H = 588;
+constexpr int HUB_H = 636;
 constexpr int TITLEBAR_H = 44;
 
 struct ThemePalette {
@@ -90,7 +91,10 @@ enum class ToggleKey {
     SvcDoSvc,
     SvcMapsBroker,
     SvcSpooler,
-    DisableMemComp
+    DisableMemComp,
+    SvcHostMerge,
+    TrimTextInput,
+    ExtraDiagSvcs
 };
 
 struct ToggleItem {
@@ -148,6 +152,7 @@ struct HubState {
     std::wstring updateBtnText = L"Check Updates";
     double stockMB = 0.0;
     double suiteMB = 0.0;
+    double svchostMB = 0.0;
 
     UpdateCheckResult pendingUpdate;
 
@@ -208,6 +213,9 @@ void InitToggleDefinitions() {
         {ToggleKey::SvcMapsBroker,      L"Services", L"MapsBroker",      L"Disable MapsBroker",          L"Stops offline maps background service",  L"MapsBroker",false,false, 1, {}},
         {ToggleKey::SvcSpooler,         L"Services", L"Spooler",         L"Disable Print Spooler",       L"Disable if no printer is connected",     L"Spooler",  false, false, 1, {}},
         {ToggleKey::DisableMemComp,     L"Modules",  L"DisableMemComp",  L"Disable Memory Compression",  L"Disable-MMAgent -mc (reboot to apply)",  nullptr,     false, false, 1, {}},
+        {ToggleKey::SvcHostMerge,       L"Modules",  L"SvcHostMerge",    L"Combine Service Hosts",       L"Raises SvcHostSplitThreshold (saves RAM)",nullptr,    false, false, 1, {}},
+        {ToggleKey::TrimTextInput,      L"Modules",  L"TrimTextInput",   L"Trim Text Input Host",        L"Disables TabletInput & typing predictions",nullptr,   false, false, 1, {}},
+        {ToggleKey::ExtraDiagSvcs,      L"Modules",  L"ExtraDiagSvcs",   L"Trim Extra Diag Services",    L"Manual/off: DPS, WerSvc, TrkWks, PcaSvc",nullptr,     false, false, 1, {}},
     };
 }
 
@@ -225,15 +233,16 @@ void LayoutHubGeometry() {
     int leftX = 24, rightX = 402;
     int colW = 354;
     int leftY = 88, rightY = 88;
-    const int rowH = 44;
+    const int leftRowH = 42;
+    const int rightRowH = 38;
 
     for (auto& t : g_hub.toggles) {
         if (t.col == 0) {
-            t.rc = {leftX, leftY, leftX + colW, leftY + rowH - 4};
-            leftY += rowH;
+            t.rc = {leftX, leftY, leftX + colW, leftY + leftRowH - 4};
+            leftY += leftRowH;
         } else {
-            t.rc = {rightX, rightY, rightX + colW, rightY + rowH - 4};
-            rightY += rowH;
+            t.rc = {rightX, rightY, rightX + colW, rightY + rightRowH - 3};
+            rightY += rightRowH;
         }
     }
 
@@ -389,6 +398,175 @@ void ApplyMemoryCompression(bool disableIt) {
     RunCommandHidden(psCmd, nullptr, 20000);
 }
 
+void ApplySvcHostMerge(bool enable) {
+    // Stock Windows 10 threshold is 0x00380000 (~3.67 GB). Raising it to 64 GB (0x04000000) groups compatible services
+    // into shared svchost.exe containers on next reboot, reducing per-host DLL/heap RAM overhead.
+    DWORD val = enable ? 0x04000000UL : 0x00380000UL;
+    WriteDwordValue(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", L"SvcHostSplitThresholdInKB", val);
+}
+
+void ApplyTrimTextInput(bool enable) {
+    RecordOriginalServiceStart(L"TabletInputService");
+    if (enable) {
+        RunCommandHidden(L"sc.exe config TabletInputService start= disabled", nullptr, 10000);
+        RunCommandHidden(L"sc.exe stop TabletInputService", nullptr, 10000);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Input\\Settings", L"EnableHwkbTextPrediction", 0);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Input\\Settings", L"MultilingualEnabled", 0);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", L"EnableAutocorrection", 0);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", L"EnableSpellchecking", 0);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", L"EnablePredictionSpaceInsertion", 0);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", L"EnableTextPrediction", 0);
+        TerminateProcessesByName(L"TextInputHost.exe");
+    } else {
+        int orig = GetPrivateProfileIntW(L"OriginalStart", L"TabletInputService", 3, g_hub.svcDefaultsIni.c_str());
+        const wchar_t* mode = (orig == 2) ? L"auto" : L"demand";
+        RunCommandHidden(L"sc.exe config TabletInputService start= " + std::wstring(mode), nullptr, 10000);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Input\\Settings", L"EnableHwkbTextPrediction", 1);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", L"EnableAutocorrection", 1);
+        WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\TabletTip\\1.7", L"EnableSpellchecking", 1);
+    }
+}
+
+void ApplyExtraDiagServices(bool enable) {
+    static const wchar_t* diagSvcs[] = {L"DPS", L"WerSvc", L"TrkWks", L"PcaSvc"};
+    for (const wchar_t* s : diagSvcs) {
+        RecordOriginalServiceStart(s);
+        if (enable) {
+            RunCommandHidden(L"sc.exe config " + std::wstring(s) + L" start= demand", nullptr, 10000);
+            RunCommandHidden(L"sc.exe stop " + std::wstring(s), nullptr, 10000);
+        } else {
+            int orig = GetPrivateProfileIntW(L"OriginalStart", s, 3, g_hub.svcDefaultsIni.c_str());
+            const wchar_t* mode = (orig == 2) ? L"auto" : L"demand";
+            RunCommandHidden(L"sc.exe config " + std::wstring(s) + L" start= " + mode, nullptr, 10000);
+            if (orig == 2) RunCommandHidden(L"sc.exe start " + std::wstring(s), nullptr, 10000);
+        }
+    }
+}
+
+bool IsWindowOwnedByExe(HWND hwnd, const wchar_t* targetExe) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t path[MAX_PATH]{};
+    DWORD sz = MAX_PATH;
+    bool match = false;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
+        match = (_wcsicmp(fs::path(path).filename().c_str(), targetExe) == 0);
+    }
+    CloseHandle(hProc);
+    return match;
+}
+
+void LaunchExplorerNonElevated() {
+    wchar_t winDir[MAX_PATH]{};
+    GetWindowsDirectoryW(winDir, MAX_PATH);
+    std::wstring expPath = std::wstring(winDir) + L"\\explorer.exe";
+
+    bool launched = false;
+    if (IsProcessElevated()) {
+        SAFER_LEVEL_HANDLE hLevel = nullptr;
+        if (SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &hLevel, nullptr)) {
+            HANDLE hToken = nullptr;
+            if (SaferComputeTokenFromLevel(hLevel, nullptr, &hToken, 0, nullptr)) {
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                wchar_t desktop[] = L"winsta0\\default";
+                si.lpDesktop = desktop;
+                PROCESS_INFORMATION pi{};
+                std::wstring cmd = L"\"" + expPath + L"\"";
+                if (CreateProcessAsUserW(hToken, expPath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                         CREATE_NEW_CONSOLE, nullptr, winDir, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    launched = true;
+                }
+                CloseHandle(hToken);
+            }
+            SaferCloseLevel(hLevel);
+        }
+    }
+
+    if (!launched) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"\"" + expPath + L"\"";
+        if (CreateProcessW(expPath.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, winDir, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            ShellExecuteW(nullptr, L"open", expPath.c_str(), nullptr, winDir, SW_SHOWNORMAL);
+        }
+    }
+}
+
+void ShutdownOtherShellInstancesAndStartExplorer() {
+    // 1. Close in-process taskbar/desktop first
+    CloseShellTaskbar();
+
+    // 2. Ask any separate ShellBai.exe taskbar process to shut down cleanly (destroying its Shell_TrayWnd host)
+    if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
+        PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
+    }
+
+    // 3. Wait until ShellBaiTaskbar AND any ShellBai-owned Shell_TrayWnd are completely gone
+    for (int i = 0; i < 15; ++i) {
+        HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr);
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        bool shellBaiStillOwnsTray = (tray && IsWindowOwnedByExe(tray, L"ShellBai.exe"));
+        if (!bar && !shellBaiStillOwnsTray) break;
+        Sleep(100);
+    }
+
+    // If another ShellBai.exe process still holds Shell_TrayWnd, terminate it so explorer.exe can initialize cleanly
+    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray && IsWindowOwnedByExe(tray, L"ShellBai.exe")) {
+        TerminateProcessesByName(L"ShellBai.exe");
+        Sleep(250);
+    }
+
+    // 4. Reset work area & minimized metrics so stock explorer.exe initializes its desktop and taskbar cleanly
+    RECT fullScreen{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullScreen, SPIF_SENDCHANGE);
+    MINIMIZEDMETRICS mm{}; mm.cbSize = sizeof(mm);
+    if (SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0)) {
+        mm.iArrange = ARW_BOTTOMLEFT;
+        SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(mm), &mm, SPIF_SENDCHANGE);
+    }
+
+    // 5. Launch real stock explorer.exe (non-elevated) if explorer's Shell_TrayWnd is not already present
+    HWND existingTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!existingTray || !IsWindowOwnedByExe(existingTray, L"explorer.exe")) {
+        LaunchExplorerNonElevated();
+        bool started = false;
+        for (int i = 0; i < 30; ++i) {
+            Sleep(150);
+            HWND t = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (t && IsWindowOwnedByExe(t, L"explorer.exe")) {
+                ShowWindow(t, SW_SHOW);
+                started = true;
+                break;
+            }
+        }
+        // One fallback retry in case first launch raced with teardown
+        if (!started) {
+            LaunchExplorerNonElevated();
+            for (int i = 0; i < 20; ++i) {
+                Sleep(150);
+                HWND t = FindWindowW(L"Shell_TrayWnd", nullptr);
+                if (t && IsWindowOwnedByExe(t, L"explorer.exe")) {
+                    ShowWindow(t, SW_SHOW);
+                    break;
+                }
+            }
+        }
+    } else {
+        ShowWindow(existingTray, SW_SHOW);
+    }
+}
+
 bool ApplyServiceState(const wchar_t* svcName, bool disableIt) {
     RecordOriginalServiceStart(svcName);
 
@@ -535,6 +713,12 @@ void WriteEmergencyDesktopScript() {
         << "sc config DoSvc start= delayed-auto >nul 2>&1\n"
         << "sc config MapsBroker start= demand >nul 2>&1\n"
         << "sc config Spooler start= auto >nul 2>&1\n"
+        << "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\" /v SvcHostSplitThresholdInKB /t REG_DWORD /d 3670016 /f >nul 2>&1\n"
+        << "sc config TabletInputService start= demand >nul 2>&1\n"
+        << "sc config DPS start= auto >nul 2>&1\n"
+        << "sc config WerSvc start= demand >nul 2>&1\n"
+        << "sc config TrkWks start= auto >nul 2>&1\n"
+        << "sc config PcaSvc start= demand >nul 2>&1\n"
         << "sc config TrustedInstaller start= demand >nul 2>&1\n"
         << "taskkill /f /im ShellBai.exe >nul 2>&1\n"
         << "start explorer.exe\n"
@@ -572,8 +756,10 @@ void UpdateRamComparison() {
         L"TextInputHost.exe", L"SearchIndexer.exe"
     };
     static const std::vector<const wchar_t*> suiteNames = {L"ShellBai.exe"};
+    static const std::vector<const wchar_t*> svcNames = {L"svchost.exe"};
     g_hub.stockMB = static_cast<double>(MeasureProcessGroupBytes(stockNames)) / (1024.0 * 1024.0);
     g_hub.suiteMB = static_cast<double>(MeasureProcessGroupBytes(suiteNames)) / (1024.0 * 1024.0);
+    g_hub.svchostMB = static_cast<double>(MeasureProcessGroupBytes(svcNames)) / (1024.0 * 1024.0);
     if (g_hub.hwnd) InvalidateRect(g_hub.hwnd, nullptr, FALSE);
 }
 
@@ -592,6 +778,9 @@ void LoadSettingsFromSystemAndIni(bool loadPendingOverrides = false) {
     for (auto& t : g_hub.toggles) {
         if (t.key == ToggleKey::FullShell) {
             t.value = fullActive;
+        } else if (t.key == ToggleKey::SvcHostMerge) {
+            DWORD thresh = 0;
+            t.value = ReadRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", L"SvcHostSplitThresholdInKB", thresh) && (thresh >= 0x01000000UL);
         } else if (t.serviceName != nullptr) {
             t.value = IsServiceCurrentlyDisabled(t.serviceName);
         } else {
@@ -629,6 +818,9 @@ bool NeedsElevationForCurrentChanges() {
         if (t.key == ToggleKey::TiWorkerManual && (changed || t.value)) return true;
         if (t.key == ToggleKey::ManualOptionalSvcs && changed) return true;
         if (t.key == ToggleKey::DisableMemComp && changed) return true;
+        if (t.key == ToggleKey::SvcHostMerge && changed) return true;
+        if (t.key == ToggleKey::TrimTextInput && changed) return true;
+        if (t.key == ToggleKey::ExtraDiagSvcs && changed) return true;
         if (t.serviceName != nullptr && changed) return true;
         if (t.key == ToggleKey::RestorePoint && t.value) return true;
     }
@@ -675,6 +867,15 @@ void ApplyToggles() {
         if (auto* tMc = FindToggle(ToggleKey::DisableMemComp); tMc && tMc->value != tMc->initialValue) {
             ApplyMemoryCompression(tMc->value);
         }
+        if (auto* tSh = FindToggle(ToggleKey::SvcHostMerge); tSh && tSh->value != tSh->initialValue) {
+            ApplySvcHostMerge(tSh->value);
+        }
+        if (auto* tTi2 = FindToggle(ToggleKey::TrimTextInput); tTi2 && tTi2->value != tTi2->initialValue) {
+            ApplyTrimTextInput(tTi2->value);
+        }
+        if (auto* tEd = FindToggle(ToggleKey::ExtraDiagSvcs); tEd && tEd->value != tEd->initialValue) {
+            ApplyExtraDiagServices(tEd->value);
+        }
     }
 
     if (auto* tVis = FindToggle(ToggleKey::VisualBestPerf); tVis && tVis->value != tVis->initialValue) {
@@ -706,11 +907,7 @@ void ApplyToggles() {
             DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
             WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
                            L"Shell", L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
-            CloseShellTaskbar();
-            if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) { PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0); Sleep(200); }
-            if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
-                ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-            }
+            ShutdownOtherShellInstancesAndStartExplorer();
         }
     }
 
@@ -776,8 +973,8 @@ void PaintHub(HWND hwnd, HDC hdc) {
     DeleteObject(divPen);
 
     // Column cards
-    DrawRoundedRect(mem, {16, 56, 386, 408}, 12, pal.card, pal.cardBorder);
-    DrawRoundedRect(mem, {394, 56, 764, 488}, 12, pal.card, pal.cardBorder);
+    DrawRoundedRect(mem, {16, 56, 386, 392}, 12, pal.card, pal.cardBorder);
+    DrawRoundedRect(mem, {394, 56, 764, 548}, 12, pal.card, pal.cardBorder);
 
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.accent);
@@ -793,53 +990,62 @@ void PaintHub(HWND hwnd, HDC hdc) {
         if (hov) DrawRoundedRect(mem, t.rc, 8, pal.btnBg, pal.cardBorder);
 
         // Pill switch on left
-        RECT sw{t.rc.left + 8, t.rc.top + 10, t.rc.left + 44, t.rc.top + 30};
+        int swTop = t.rc.top + ((t.rc.bottom - t.rc.top) - 20) / 2;
+        RECT sw{t.rc.left + 8, swTop, t.rc.left + 44, swTop + 20};
         DrawRoundedRect(mem, sw, 18, t.value ? pal.accent : pal.pillOff, t.value ? pal.accent : pal.pillOff);
         int knobX = t.value ? (sw.right - 17) : (sw.left + 3);
         DrawRoundedRect(mem, {knobX, sw.top + 3, knobX + 14, sw.top + 17}, 14, RGB(255, 255, 255), RGB(255, 255, 255));
 
         SelectObject(mem, g_hub.hBoldFont);
         SetTextColor(mem, pal.text);
-        RECT tr{t.rc.left + 54, t.rc.top + 4, t.rc.right - 6, t.rc.top + 21};
+        RECT tr{t.rc.left + 54, t.rc.top + 2, t.rc.right - 6, t.rc.top + 18};
         DrawTextW(mem, t.title, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(mem, g_hub.hSmallFont);
         SetTextColor(mem, pal.muted);
-        RECT sr{t.rc.left + 54, t.rc.top + 21, t.rc.right - 6, t.rc.bottom - 2};
+        RECT sr{t.rc.left + 54, t.rc.top + 18, t.rc.right - 6, t.rc.bottom - 1};
         DrawTextW(mem, t.subtitle, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // Live RAM comparison bar (compact card under left column)
-    RECT ramCard{16, 416, 386, 532};
+    // Live RAM comparison card under left column
+    RECT ramCard{16, 400, 386, 584};
     DrawRoundedRect(mem, ramCard, 10, pal.card, pal.cardBorder);
     wchar_t ramLine[128]{};
-    swprintf_s(ramLine, L"RAM: Stock %.0f MB  vs  ShellBai %.1f MB", g_hub.stockMB, g_hub.suiteMB);
+    swprintf_s(ramLine, L"Shell RAM: Stock %.0f MB  vs  ShellBai %.1f MB", g_hub.stockMB, g_hub.suiteMB);
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.text);
-    RECT rl{28, 424, 374, 444};
+    RECT rl{28, 412, 374, 432};
     DrawTextW(mem, ramLine, -1, &rl, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT track{28, 452, 374, 464};
+    RECT track{28, 440, 374, 452};
     DrawRoundedRect(mem, track, 6, pal.barTrack, pal.barTrack);
     double ratio = (g_hub.stockMB > 1.0) ? std::clamp(g_hub.suiteMB / g_hub.stockMB, 0.04, 1.0) : 0.08;
     RECT fill{track.left, track.top, track.left + static_cast<int>((track.right - track.left) * ratio), track.bottom};
     DrawRoundedRect(mem, fill, 6, pal.accent, pal.accent);
 
+    wchar_t svcLine[128]{};
+    swprintf_s(svcLine, L"Service Hosts (svchost.exe) total: %.0f MB", g_hub.svchostMB);
+    SelectObject(mem, g_hub.hBoldFont);
+    SetTextColor(mem, pal.text);
+    RECT rSvc{28, 466, 374, 486};
+    DrawTextW(mem, svcLine, -1, &rSvc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.muted);
-    RECT rSub{28, 470, 374, 488};
-    DrawTextW(mem, L"Live working set comparison (refreshes every 2s)", -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    RECT rKeys{28, 496, 374, 522};
+    RECT rSub{28, 488, 374, 524};
+    DrawTextW(mem, L"Tip: Combine Service Hosts + Trim Extra Diag Services\nreduces svchost RAM after reboot (all reversible).", -1, &rSub, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+
+    RECT rKeys{28, 540, 374, 570};
     DrawRoundedRect(mem, rKeys, 6, pal.barTrack, pal.cardBorder);
     SetTextColor(mem, pal.accent);
     DrawTextW(mem, L"Win+E Files  |  Win+PrtScn Shot  |  Win+Shift+S Snip", -1, &rKeys, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Compact status strip under right column
-    RECT stCard{394, 496, 764, 532};
+    RECT stCard{394, 554, 764, 584};
     DrawRoundedRect(mem, stCard, 10, pal.card, pal.cardBorder);
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.muted);
-    RECT stTxt{406, 500, 754, 528};
+    RECT stTxt{406, 556, 754, 582};
     DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // Action buttons
@@ -899,9 +1105,8 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
         case ActionId::RestoreShellBtn:
             if (!IsProcessElevated()) {
                 if (MessageBoxW(hwnd, L"Restoring Shell & Visual Modules (explorer.exe + Win10 visuals) requires Administrator rights.\nRelaunch as Administrator and restore Shell & Visuals now?", L"Restore Shell & Visuals", MB_ICONQUESTION | MB_YESNO) == IDYES) {
-                    CloseShellTaskbar();
-                    ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--restore-shell", GetExeDirectory().c_str(), SW_SHOWNORMAL);
-                    DestroyWindow(hwnd);
+                    HINSTANCE res = ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--restore-shell", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(res) > 32) DestroyWindow(hwnd);
                 }
             } else {
                 RunRestoreShellVisuals(false);
@@ -913,8 +1118,8 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
         case ActionId::RestoreServicesBtn:
             if (!IsProcessElevated()) {
                 if (MessageBoxW(hwnd, L"Restoring Windows Services & System Lightening requires Administrator rights.\nRelaunch as Administrator and restore Services now?", L"Restore Services", MB_ICONQUESTION | MB_YESNO) == IDYES) {
-                    ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--restore-services", GetExeDirectory().c_str(), SW_SHOWNORMAL);
-                    if (!IsShellTaskbarOpen()) DestroyWindow(hwnd);
+                    HINSTANCE res = ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--restore-services", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(res) > 32 && !IsShellTaskbarOpen()) DestroyWindow(hwnd);
                 }
             } else {
                 RunRestoreServices(false);
@@ -926,9 +1131,8 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
         case ActionId::RestoreBtn:
             if (!IsProcessElevated()) {
                 if (MessageBoxW(hwnd, L"Restoring ALL stock Windows settings (Shell, Visuals, and Services) requires Administrator rights.\nRelaunch as Administrator and restore all now?", L"Restore All Stock", MB_ICONQUESTION | MB_YESNO) == IDYES) {
-                    CloseShellTaskbar();
-                    ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--panic", GetExeDirectory().c_str(), SW_SHOWNORMAL);
-                    DestroyWindow(hwnd);
+                    HINSTANCE res = ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--panic", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(res) > 32) DestroyWindow(hwnd);
                 }
             } else {
                 RunPanicRestore(false);
@@ -1141,24 +1345,7 @@ void RunRestoreShellVisuals(bool silent) {
     WritePrivateProfileStringW(L"Modules", L"ClipBai", L"1", g_hub.iniPath.c_str());
     ClearPendingSelections();
 
-    CloseShellTaskbar();
-    if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
-        PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
-        Sleep(250);
-    }
-
-    if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-        for (int i = 0; i < 20; ++i) {
-            Sleep(150);
-            if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-                ShowWindow(tray, SW_SHOW);
-                break;
-            }
-        }
-    } else if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-        ShowWindow(tray, SW_SHOW);
-    }
+    ShutdownOtherShellInstancesAndStartExplorer();
 }
 
 void RunRestoreServices(bool silent) {
@@ -1180,10 +1367,16 @@ void RunRestoreServices(bool silent) {
     ApplyManualFirstOptionalServices(false);
     ApplyTiWorkerManualMode(false);
     ApplyMemoryCompression(false);
+    ApplySvcHostMerge(false);
+    ApplyTrimTextInput(false);
+    ApplyExtraDiagServices(false);
 
     WritePrivateProfileStringW(L"Modules", L"TiWorkerManual", L"0", g_hub.iniPath.c_str());
     WritePrivateProfileStringW(L"Modules", L"ManualOptSvcs", L"0", g_hub.iniPath.c_str());
     WritePrivateProfileStringW(L"Modules", L"DisableMemComp", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"SvcHostMerge", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"TrimTextInput", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"ExtraDiagSvcs", L"0", g_hub.iniPath.c_str());
     ClearPendingSelections();
 }
 
