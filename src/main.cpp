@@ -11,6 +11,7 @@ void RequestQuitIfNoWindows() {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
+    InitWin32DarkMode();
     std::wstring cmd = lpCmdLine ? lpCmdLine : L"";
 
     if (cmd.find(L"--panic") != std::wstring::npos) {
@@ -24,21 +25,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
+    bool applyPending = (cmd.find(L"--apply-pending") != std::wstring::npos);
+
     ShellBaiIpcCmd desiredCmd = IPC_OPEN_HUB;
     if (cmd.find(L"--shell") != std::wstring::npos) desiredCmd = IPC_OPEN_SHELL;
     else if (cmd.find(L"--explorer") != std::wstring::npos) desiredCmd = IPC_OPEN_EXPLORER;
     else if (cmd.find(L"--reg") != std::wstring::npos) desiredCmd = IPC_OPEN_REG;
 
-    // Single-instance check (elevated Hub is allowed to open its own admin instance if needed)
     HANDLE hMutex = nullptr;
     if (!IsProcessElevated()) {
         hMutex = CreateMutexW(nullptr, TRUE, L"Local\\ShellBaiSingleProcessMutex");
         if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             HWND existing = FindWindowW(L"ShellBaiTaskbar", nullptr);
             if (!existing) existing = FindWindowW(L"ShellBaiHubWindow", nullptr);
-            if (existing) {
-                PostMessageW(existing, WM_SHELLBAI_IPC, desiredCmd, 0);
-            }
+            if (existing) PostMessageW(existing, WM_SHELLBAI_IPC, desiredCmd, 0);
             CloseHandle(hMutex);
             return 0;
         }
@@ -56,7 +56,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         case IPC_OPEN_EXPLORER: OpenExplorerWindow(); break;
         case IPC_OPEN_REG: OpenRegWindow(); break;
         case IPC_OPEN_HUB:
-        default: OpenHubWindow(); break;
+        default: OpenHubWindow(applyPending); break;
     }
 
     MSG msg{};

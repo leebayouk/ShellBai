@@ -22,56 +22,109 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr UINT TIMER_RAM_ID = 1;
-constexpr int HUB_W = 860;
-constexpr int HUB_H = 610;
-constexpr int TITLEBAR_H = 40;
+constexpr int HUB_W = 780;
+constexpr int HUB_H = 548;
+constexpr int TITLEBAR_H = 44;
 
-enum HubControlId : int {
-    ID_BTN_MINIMIZE = 90,
-    ID_BTN_CLOSE,
-
-    ID_CHK_FULL_SHELL = 101,
-    ID_CHK_START_MENU,
-    ID_CHK_QUICK_SEARCH,
-    ID_CHK_TRAY_FLYOUTS,
-    ID_CHK_CLIPBAI,
-
-    ID_CHK_SVC_WSEARCH = 120,
-    ID_CHK_SVC_SYSMAIN,
-    ID_CHK_SVC_DIAGTRACK,
-    ID_CHK_SVC_DOSVC,
-    ID_CHK_SVC_MAPSBROKER,
-    ID_CHK_SVC_SPOOLER,
-    ID_CHK_TIWORKER_MANUAL,
-    ID_CHK_DWM_LOW_LOAD,
-    ID_CHK_RESTORE_POINT,
-
-    ID_BTN_APPLY = 201,
-    ID_BTN_RESTORE_STOCK,
-    ID_BTN_LAUNCH_EXPLORER,
-    ID_BTN_LAUNCH_REG,
-    ID_BTN_PREVIEW_SHELL,
-    ID_BTN_OPEN_BACKUPS,
-    ID_BTN_CHECK_UPDATE,
-
-    ID_PREVIEW_PANEL = 301,
-    ID_EDIT_LOG
+struct ThemePalette {
+    COLORREF bg;
+    COLORREF card;
+    COLORREF cardBorder;
+    COLORREF text;
+    COLORREF muted;
+    COLORREF accent;
+    COLORREF accentHover;
+    COLORREF pillOff;
+    COLORREF btnBg;
+    COLORREF btnHover;
+    COLORREF dangerBg;
+    COLORREF dangerHover;
+    COLORREF barTrack;
 };
 
-struct ManagedService {
-    int checkboxId;
-    const wchar_t* serviceName;
-    const wchar_t* label;
-    HWND hwndChk = nullptr;
+constexpr ThemePalette DARK_THEME = {
+    RGB(15, 18, 24),   // bg
+    RGB(23, 28, 37),   // card
+    RGB(42, 50, 66),   // cardBorder
+    RGB(238, 242, 248),// text
+    RGB(148, 160, 178),// muted
+    RGB(0, 184, 230),  // accent
+    RGB(28, 204, 248), // accentHover
+    RGB(56, 65, 82),   // pillOff
+    RGB(32, 39, 52),   // btnBg
+    RGB(46, 56, 74),   // btnHover
+    RGB(135, 42, 52),  // dangerBg
+    RGB(165, 52, 64),  // dangerHover
+    RGB(36, 44, 58)    // barTrack
 };
 
-ManagedService g_services[] = {
-    {ID_CHK_SVC_WSEARCH,    L"WSearch",    L"WSearch (Disable Windows Search Indexer)"},
-    {ID_CHK_SVC_SYSMAIN,    L"SysMain",    L"SysMain (Disable Superfetch preloading)"},
-    {ID_CHK_SVC_DIAGTRACK,  L"DiagTrack",  L"DiagTrack (Disable background telemetry)"},
-    {ID_CHK_SVC_DOSVC,      L"DoSvc",      L"DoSvc (Disable P2P update sharing)"},
-    {ID_CHK_SVC_MAPSBROKER, L"MapsBroker", L"MapsBroker (Disable offline maps manager)"},
-    {ID_CHK_SVC_SPOOLER,    L"Spooler",    L"Spooler (Disable Print Spooler)"},
+constexpr ThemePalette LIGHT_THEME = {
+    RGB(244, 247, 250),// bg
+    RGB(255, 255, 255),// card
+    RGB(216, 224, 234),// cardBorder
+    RGB(22, 30, 42),   // text
+    RGB(102, 114, 130),// muted
+    RGB(0, 148, 204),  // accent
+    RGB(0, 168, 228),  // accentHover
+    RGB(196, 206, 218),// pillOff
+    RGB(234, 240, 246),// btnBg
+    RGB(218, 228, 238),// btnHover
+    RGB(220, 68, 76),  // dangerBg
+    RGB(200, 52, 62),  // dangerHover
+    RGB(224, 232, 240) // barTrack
+};
+
+enum class ToggleKey {
+    FullShell,
+    StartMenu,
+    QuickSearch,
+    TrayFlyouts,
+    ClipBai,
+    RestorePoint,
+    VisualBestPerf,
+    TiWorkerManual,
+    ManualOptionalSvcs,
+    SvcWSearch,
+    SvcSysMain,
+    SvcDiagTrack,
+    SvcDoSvc,
+    SvcMapsBroker,
+    SvcSpooler
+};
+
+struct ToggleItem {
+    ToggleKey key;
+    const wchar_t* iniSection;
+    const wchar_t* iniName;
+    const wchar_t* title;
+    const wchar_t* subtitle;
+    const wchar_t* serviceName; // non-null for individual services
+    bool value = false;
+    bool initialValue = false;
+    int col = 0; // 0 = left, 1 = right
+    RECT rc{};
+};
+
+enum class ActionId {
+    None,
+    ThemeToggle,
+    UpdateBtn,
+    MinimizeBtn,
+    CloseBtn,
+    OpenExplorer,
+    OpenReg,
+    OpenBackups,
+    PreviewShell,
+    ApplyBtn,
+    RestoreBtn
+};
+
+struct ActionButton {
+    ActionId id;
+    std::wstring label;
+    RECT rc{};
+    bool primary = false;
+    bool danger = false;
 };
 
 struct HubState {
@@ -80,26 +133,18 @@ struct HubState {
     HFONT hBoldFont = nullptr;
     HFONT hTitleFont = nullptr;
     HFONT hSmallFont = nullptr;
-    HBRUSH hBgBrush = nullptr;
+    HICON hAppIcon = nullptr;
 
-    HWND chkFullShell = nullptr;
-    HWND chkStartMenu = nullptr;
-    HWND chkQuickSearch = nullptr;
-    HWND chkTrayFlyouts = nullptr;
-    HWND chkClipBai = nullptr;
-    HWND chkTiWorkerManual = nullptr;
-    HWND chkDwmLowLoad = nullptr;
-    HWND chkRestorePoint = nullptr;
+    bool darkMode = true;
+    bool busy = false;
+    int hoverToggle = -1;
+    int hoverButton = -1;
 
-    HWND btnApply = nullptr;
-    HWND btnRestore = nullptr;
-    HWND btnUpdate = nullptr;
-    HWND previewPanel = nullptr;
-    HWND ramStockLabel = nullptr;
-    HWND ramSuiteLabel = nullptr;
-    HWND ramDeltaLabel = nullptr;
-    HWND statusPill = nullptr;
-    HWND editLog = nullptr;
+    std::wstring statusText = L"Ready. Changes save cleanly with or without System Restore Point.";
+    std::wstring shellPillText = L"Stock Shell (HKCU Ready)";
+    std::wstring updateBtnText = L"Check Updates";
+    double stockMB = 0.0;
+    double suiteMB = 0.0;
 
     UpdateCheckResult pendingUpdate;
 
@@ -108,18 +153,27 @@ struct HubState {
     std::wstring svcDefaultsIni;
     std::wstring backupRoot;
     bool pathsInit = false;
+
+    std::vector<ToggleItem> toggles;
+    std::vector<ActionButton> buttons;
 };
 
 HubState g_hub;
+
+const ThemePalette& Palette() {
+    return g_hub.darkMode ? DARK_THEME : LIGHT_THEME;
+}
 
 void InitHubPaths() {
     if (g_hub.pathsInit) return;
     g_hub.exeDir = GetExeDirectory();
     g_hub.iniPath = (fs::path(g_hub.exeDir) / L"ShellBai.ini").wstring();
 
-    wchar_t progData[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"ProgramData", progData, MAX_PATH) > 0) {
-        fs::path root = fs::path(progData) / L"ShellBai";
+    // Use %LocalAppData%\ShellBai so non-admin backups & defaults always succeed without permission errors
+    PWSTR localApp = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+        fs::path root = fs::path(localApp) / L"ShellBai";
+        CoTaskMemFree(localApp);
         std::error_code ec;
         fs::create_directories(root, ec);
         g_hub.backupRoot = (root / L"Backups").wstring();
@@ -131,16 +185,72 @@ void InitHubPaths() {
     g_hub.pathsInit = true;
 }
 
-bool IsChecked(HWND chk) {
-    return chk && (SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+void InitToggleDefinitions() {
+    if (!g_hub.toggles.empty()) return;
+    g_hub.toggles = {
+        {ToggleKey::FullShell,          L"Modules",  L"FullShell",       L"Full Shell Replacement",      L"Per-user HKCU + IniFileMapping",         nullptr,     false, false, 0, {}},
+        {ToggleKey::StartMenu,          L"Modules",  L"StartMenu",       L"Win32 Start Menu",            L"Replaces StartMenuExperienceHost",       nullptr,     true,  true,  0, {}},
+        {ToggleKey::QuickSearch,        L"Modules",  L"QuickSearch",     L"Quick Search (Ctrl+Space)",   L"Lightweight app & shortcut launcher",    nullptr,     true,  true,  0, {}},
+        {ToggleKey::TrayFlyouts,        L"Modules",  L"TrayFlyouts",     L"Win32 Tray Flyouts",          L"Volume, Clock/Calendar & Network",       nullptr,     true,  true,  0, {}},
+        {ToggleKey::ClipBai,            L"Modules",  L"ClipBai",         L"ClipBai (Ctrl+Shift+B)",      L"Clipboard history with auto-paste",      nullptr,     true,  true,  0, {}},
+        {ToggleKey::RestorePoint,       L"Modules",  L"RestorePoint",    L"System Restore Point",        L"Optional pre-apply Windows checkpoint",  nullptr,     false, false, 0, {}},
+        {ToggleKey::VisualBestPerf,     L"Modules",  L"VisualBestPerf",  L"Visual Effects: Best Perf",   L"DWM transparency, Peek & animations off",nullptr,     false, false, 0, {}},
+
+        {ToggleKey::TiWorkerManual,     L"Modules",  L"TiWorkerManual",  L"TrustedInstaller Manual",     L"Stops background TiWorker CPU spikes",   nullptr,     false, false, 1, {}},
+        {ToggleKey::ManualOptionalSvcs, L"Modules",  L"ManualOptSvcs",   L"Manual-First Optional Svcs",  L"Sets Fax, RemoteRegistry, WbioSrvc",     nullptr,     false, false, 1, {}},
+        {ToggleKey::SvcWSearch,         L"Services", L"WSearch",         L"Disable WSearch",             L"Stops SearchIndexer disk & RAM load",    L"WSearch",  false, false, 1, {}},
+        {ToggleKey::SvcSysMain,         L"Services", L"SysMain",         L"Disable SysMain",             L"Stops Superfetch RAM preloading",        L"SysMain",  false, false, 1, {}},
+        {ToggleKey::SvcDiagTrack,       L"Services", L"DiagTrack",       L"Disable DiagTrack",           L"Stops background Windows telemetry",     L"DiagTrack",false, false, 1, {}},
+        {ToggleKey::SvcDoSvc,           L"Services", L"DoSvc",           L"Disable DoSvc",               L"Stops P2P Windows Update sharing",       L"DoSvc",    false, false, 1, {}},
+        {ToggleKey::SvcMapsBroker,      L"Services", L"MapsBroker",      L"Disable MapsBroker",          L"Stops offline maps background service",  L"MapsBroker",false,false, 1, {}},
+        {ToggleKey::SvcSpooler,         L"Services", L"Spooler",         L"Disable Print Spooler",       L"Disable if no printer is connected",     L"Spooler",  false, false, 1, {}},
+    };
 }
 
-void AppendLog(const std::wstring& line) {
-    if (!g_hub.editLog) return;
-    int len = GetWindowTextLengthW(g_hub.editLog);
-    SendMessageW(g_hub.editLog, EM_SETSEL, len, len);
-    std::wstring lineText = line + L"\r\n";
-    SendMessageW(g_hub.editLog, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(lineText.c_str()));
+ToggleItem* FindToggle(ToggleKey k) {
+    for (auto& t : g_hub.toggles) if (t.key == k) return &t;
+    return nullptr;
+}
+
+bool GetToggleVal(ToggleKey k) {
+    if (auto* t = FindToggle(k)) return t->value;
+    return false;
+}
+
+void LayoutHubGeometry() {
+    int leftX = 24, rightX = 402;
+    int colW = 354;
+    int leftY = 88, rightY = 88;
+    const int rowH = 44;
+
+    for (auto& t : g_hub.toggles) {
+        if (t.col == 0) {
+            t.rc = {leftX, leftY, leftX + colW, leftY + rowH - 4};
+            leftY += rowH;
+        } else {
+            t.rc = {rightX, rightY, rightX + colW, rightY + rowH - 4};
+            rightY += rowH;
+        }
+    }
+
+    g_hub.buttons = {
+        {ActionId::ThemeToggle,  g_hub.darkMode ? L"Light" : L"Dark", {HUB_W - 270, 9, HUB_W - 214, 35}, false, false},
+        {ActionId::UpdateBtn,    g_hub.updateBtnText,                 {HUB_W - 206, 9, HUB_W - 84,  35}, false, false},
+        {ActionId::MinimizeBtn,  L"-",                                {HUB_W - 76,  9, HUB_W - 44,  35}, false, false},
+        {ActionId::CloseBtn,     L"X",                                {HUB_W - 38,  9, HUB_W - 8,   35}, false, false},
+
+        {ActionId::OpenExplorer, L"ExplorerBai",   {20,  HUB_H - 46, 114, HUB_H - 14}, false, false},
+        {ActionId::OpenReg,      L"RegBai",        {122, HUB_H - 46, 198, HUB_H - 14}, false, false},
+        {ActionId::OpenBackups,  L"Backups",       {206, HUB_H - 46, 286, HUB_H - 14}, false, false},
+        {ActionId::PreviewShell, L"Preview Shell", {376, HUB_H - 46, 492, HUB_H - 14}, false, false},
+        {ActionId::ApplyBtn,     L"Apply Changes", {500, HUB_H - 46, 628, HUB_H - 14}, true,  false},
+        {ActionId::RestoreBtn,   L"Restore Stock", {636, HUB_H - 46, 760, HUB_H - 14}, false, true },
+    };
+}
+
+void SetStatus(const std::wstring& s) {
+    g_hub.statusText = s;
+    if (g_hub.hwnd) InvalidateRect(g_hub.hwnd, nullptr, FALSE);
 }
 
 bool RunCommandHidden(const std::wstring& cmdLine, DWORD* outExitCode = nullptr, DWORD timeoutMs = 45000) {
@@ -151,9 +261,7 @@ bool RunCommandHidden(const std::wstring& cmdLine, DWORD* outExitCode = nullptr,
 
     PROCESS_INFORMATION pi{};
     std::wstring mutableCmd = cmdLine;
-    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return false;
-    }
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
 
     DWORD startTick = GetTickCount();
     while (true) {
@@ -163,13 +271,8 @@ bool RunCommandHidden(const std::wstring& cmdLine, DWORD* outExitCode = nullptr,
         if (waitRes == WAIT_OBJECT_0) break;
         if (waitRes == WAIT_OBJECT_0 + 1) {
             MSG m{};
-            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-        } else {
-            break;
-        }
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        } else break;
     }
 
     DWORD code = 1;
@@ -184,13 +287,10 @@ std::wstring ReadRegString(HKEY root, const wchar_t* subKey, const wchar_t* valu
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
     wchar_t buf[1024]{};
-    DWORD size = sizeof(buf) - sizeof(wchar_t);
-    DWORD type = 0;
+    DWORD size = sizeof(buf) - sizeof(wchar_t), type = 0;
     std::wstring out;
     if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        out = buf;
-    }
+        (type == REG_SZ || type == REG_EXPAND_SZ)) out = buf;
     RegCloseKey(hKey);
     return out;
 }
@@ -207,8 +307,7 @@ bool WriteRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName, 
 bool ReadRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD& outVal) {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return false;
-    DWORD size = sizeof(DWORD);
-    DWORD type = 0;
+    DWORD size = sizeof(DWORD), type = 0;
     LONG res = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&outVal), &size);
     RegCloseKey(hKey);
     return (res == ERROR_SUCCESS && type == REG_DWORD);
@@ -233,8 +332,7 @@ void DeleteRegValueSafe(HKEY root, const wchar_t* subKey, const wchar_t* valueNa
 void TerminateProcessesByName(const wchar_t* exeName) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, exeName) == 0 && pe.th32ProcessID != GetCurrentProcessId()) {
@@ -252,14 +350,13 @@ void RecordOriginalServiceStart(const wchar_t* svcName) {
     std::wstring keyPath = L"SYSTEM\\CurrentControlSet\\Services\\" + std::wstring(svcName);
     DWORD startVal = 3;
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Start", startVal)) {
-        std::wstring s = std::to_wstring(startVal);
-        WritePrivateProfileStringW(L"OriginalStart", svcName, s.c_str(), g_hub.svcDefaultsIni.c_str());
+        WritePrivateProfileStringW(L"OriginalStart", svcName, std::to_wstring(startVal).c_str(), g_hub.svcDefaultsIni.c_str());
     }
 }
 
-void ApplyServiceToggle(const wchar_t* svcName, bool disableService) {
+void ApplyServiceState(const wchar_t* svcName, bool disableIt) {
     RecordOriginalServiceStart(svcName);
-    if (disableService) {
+    if (disableIt) {
         RunCommandHidden(L"sc.exe config " + std::wstring(svcName) + L" start= disabled", nullptr, 10000);
         RunCommandHidden(L"sc.exe stop " + std::wstring(svcName), nullptr, 10000);
     } else {
@@ -270,18 +367,39 @@ void ApplyServiceToggle(const wchar_t* svcName, bool disableService) {
     }
 }
 
-void ApplyDwmLowOverhead(bool enable) {
+void ApplyManualFirstOptionalServices(bool enable) {
+    static const wchar_t* optSvcs[] = {L"Fax", L"RemoteRegistry", L"WbioSrvc"};
+    for (const wchar_t* s : optSvcs) {
+        RecordOriginalServiceStart(s);
+        if (enable) {
+            RunCommandHidden(L"sc.exe config " + std::wstring(s) + L" start= demand", nullptr, 10000);
+            RunCommandHidden(L"sc.exe stop " + std::wstring(s), nullptr, 10000);
+        } else {
+            int orig = GetPrivateProfileIntW(L"OriginalStart", s, 3, g_hub.svcDefaultsIni.c_str());
+            const wchar_t* mode = (orig == 2) ? L"auto" : ((orig == 4) ? L"disabled" : L"demand");
+            RunCommandHidden(L"sc.exe config " + std::wstring(s) + L" start= " + mode, nullptr, 10000);
+        }
+    }
+}
+
+void ApplyVisualBestPerformance(bool enable) {
+    // Reversible Windows 10 Visual Effects "Best Performance" + DWM Low-Overhead
     WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", enable ? 0 : 1);
     WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"EnableAeroPeek", enable ? 0 : 1);
     WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AlwaysHibernateThumbnails", 0);
     WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"TaskbarAnimations", enable ? 0 : 1);
+    WriteDwordValue(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects", L"VisualFXSetting", enable ? 2 : 0);
 
-    ANIMATIONINFO ai{};
-    ai.cbSize = sizeof(ai);
-    ai.iMinAnimate = enable ? 0 : 1;
+    ANIMATIONINFO ai{sizeof(ai), enable ? 0 : 1};
+    PVOID flag = reinterpret_cast<PVOID>(static_cast<INT_PTR>(enable ? 0 : 1));
     SystemParametersInfoW(SPI_SETANIMATION, sizeof(ai), &ai, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-    SystemParametersInfoW(SPI_SETDROPSHADOW, 0, reinterpret_cast<PVOID>(static_cast<INT_PTR>(enable ? 0 : 1)), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-    SystemParametersInfoW(SPI_SETMENUANIMATION, 0, reinterpret_cast<PVOID>(static_cast<INT_PTR>(enable ? 0 : 1)), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETDROPSHADOW, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETMENUANIMATION, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETMENUFADE, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETTOOLTIPANIMATION, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETCOMBOBOXANIMATION, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETLISTBOXSMOOTHSCROLLING, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETSELECTIONFADE, 0, flag, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
 }
 
 void ApplyTiWorkerManualMode(bool enable) {
@@ -293,29 +411,26 @@ void ApplyTiWorkerManualMode(bool enable) {
 }
 
 bool CreateSafetySnapshot(bool createRestorePoint) {
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
+    SYSTEMTIME st{}; GetLocalTime(&st);
     wchar_t stamp[64]{};
     swprintf_s(stamp, L"backup_%04u%02u%02u_%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 
     fs::path dir = fs::path(g_hub.backupRoot) / stamp;
     std::error_code ec;
     fs::create_directories(dir, ec);
-    if (ec) { AppendLog(L"[ERROR] Could not create backup folder."); return false; }
+    if (ec) return false;
 
     RunCommandHidden(L"reg.exe export \"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" \"" + (dir / L"winlogon_hkcu.reg").wstring() + L"\" /y", nullptr, 15000);
     RunCommandHidden(L"reg.exe export \"HKCU\\Software\\Microsoft\\Windows\\DWM\" \"" + (dir / L"dwm_user.reg").wstring() + L"\" /y", nullptr, 15000);
-    AppendLog(L"[OK] Registry snapshot saved: " + dir.filename().wstring());
 
     if (createRestorePoint && IsProcessElevated()) {
-        AppendLog(L"[INFO] Creating Windows System Restore Point...");
+        SetStatus(L"Creating Windows System Restore Point...");
         DWORD exitCode = 1;
         RunCommandHidden(
             L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "
             L"\"Enable-ComputerRestore -Drive 'C:\\' -ErrorAction SilentlyContinue; "
             L"Checkpoint-Computer -Description 'ShellBai Pre-Change Backup' -RestorePointType MODIFY_SETTINGS\"",
             &exitCode, 90000);
-        AppendLog(exitCode == 0 ? L"[OK] System Restore Point created." : L"[WARN] Restore Point skipped/rate-limited (registry backup OK).");
     }
     return true;
 }
@@ -328,12 +443,12 @@ void WriteEmergencyDesktopScript() {
 
     std::ofstream out(batPath, std::ios::out | std::ios::trunc);
     if (!out.is_open()) return;
-
     out << "@echo off\n"
         << "title ShellBai Emergency Windows Restore\n"
-        << "echo Restoring stock Windows Explorer shell and services...\n"
+        << "echo Restoring stock Windows Explorer shell, visual effects, and services...\n"
         << "reg delete \"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /f >nul 2>&1\n"
         << "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot\" /v Shell /t REG_SZ /d \"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /f >nul 2>&1\n"
+        << "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v AutoRestartShell /t REG_DWORD /d 1 /f >nul 2>&1\n"
         << "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /t REG_SZ /d \"explorer.exe\" /f >nul 2>&1\n"
         << "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\" /v EnableTransparency /t REG_DWORD /d 1 /f >nul 2>&1\n"
         << "reg add \"HKCU\\Software\\Microsoft\\Windows\\DWM\" /v EnableAeroPeek /t REG_DWORD /d 1 /f >nul 2>&1\n"
@@ -346,18 +461,15 @@ void WriteEmergencyDesktopScript() {
         << "sc config TrustedInstaller start= demand >nul 2>&1\n"
         << "taskkill /f /im ShellBai.exe >nul 2>&1\n"
         << "start explorer.exe\n"
-        << "echo.\n"
         << "echo Stock Windows Explorer restored. Sign out or restart if needed.\n"
         << "pause\n";
-    out.close();
 }
 
 uint64_t MeasureProcessGroupBytes(const std::vector<const wchar_t*>& names) {
     uint64_t total = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
             bool match = false;
@@ -383,393 +495,419 @@ void UpdateRamComparison() {
         L"TextInputHost.exe", L"SearchIndexer.exe"
     };
     static const std::vector<const wchar_t*> suiteNames = {L"ShellBai.exe"};
-
-    double stockMB = static_cast<double>(MeasureProcessGroupBytes(stockNames)) / (1024.0 * 1024.0);
-    double suiteMB = static_cast<double>(MeasureProcessGroupBytes(suiteNames)) / (1024.0 * 1024.0);
-
-    wchar_t b1[96]{}, b2[96]{}, b3[128]{};
-    swprintf_s(b1, L"Stock Windows Shell Processes:  %.1f MB", stockMB);
-    swprintf_s(b2, L"ShellBai Single Process:        %.1f MB", suiteMB);
-    if (stockMB > 1.0 && suiteMB > 0.1) {
-        double diff = stockMB - suiteMB;
-        swprintf_s(b3, L"Measured Difference: %.1f MB (%.0f%% lighter footprint)", diff, std::clamp((diff / stockMB) * 100.0, 0.0, 99.0));
-    } else {
-        swprintf_s(b3, L"Status: Running lightweight single-process ShellBai");
-    }
-
-    if (g_hub.ramStockLabel) SetWindowTextW(g_hub.ramStockLabel, b1);
-    if (g_hub.ramSuiteLabel) SetWindowTextW(g_hub.ramSuiteLabel, b2);
-    if (g_hub.ramDeltaLabel) SetWindowTextW(g_hub.ramDeltaLabel, b3);
+    g_hub.stockMB = static_cast<double>(MeasureProcessGroupBytes(stockNames)) / (1024.0 * 1024.0);
+    g_hub.suiteMB = static_cast<double>(MeasureProcessGroupBytes(suiteNames)) / (1024.0 * 1024.0);
+    if (g_hub.hwnd) InvalidateRect(g_hub.hwnd, nullptr, FALSE);
 }
 
-bool EnsureElevatedOrRelaunch(const wchar_t* args) {
-    if (IsProcessElevated()) return true;
-    int ans = MessageBoxW(g_hub.hwnd,
-        L"This action modifies Windows services or system settings and requires Administrator rights.\n\nRelaunch ShellBai Hub with Administrator privileges now?",
-        L"Administrator Required", MB_ICONQUESTION | MB_YESNO);
-    if (ans == IDYES) {
-        ShellExecuteW(g_hub.hwnd, L"runas", GetExePath().c_str(), args, GetExeDirectory().c_str(), SW_SHOWNORMAL);
-        if (g_hub.hwnd && !IsShellTaskbarOpen()) PostMessageW(g_hub.hwnd, WM_CLOSE, 0, 0);
+bool IsFullShellActuallyActive() {
+    std::wstring hkcuShell = ReadRegString(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
+    std::wstring mapping = ReadRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot", L"Shell");
+    return (hkcuShell.find(L"ShellBai.exe") != std::wstring::npos) &&
+           (_wcsnicmp(mapping.c_str(), L"USR:", 4) == 0);
+}
+
+void LoadSettingsFromSystemAndIni(bool loadPendingOverrides = false) {
+    InitToggleDefinitions();
+    g_hub.darkMode = GetPrivateProfileIntW(L"UI", L"DarkTheme", 1, g_hub.iniPath.c_str()) != 0;
+
+    bool fullActive = IsFullShellActuallyActive();
+    for (auto& t : g_hub.toggles) {
+        if (t.key == ToggleKey::FullShell) {
+            t.value = fullActive;
+        } else {
+            int defVal = (t.key == ToggleKey::StartMenu || t.key == ToggleKey::QuickSearch ||
+                          t.key == ToggleKey::TrayFlyouts || t.key == ToggleKey::ClipBai) ? 1 : 0;
+            t.value = GetPrivateProfileIntW(t.iniSection, t.iniName, defVal, g_hub.iniPath.c_str()) != 0;
+        }
+        t.initialValue = t.value;
+
+        if (loadPendingOverrides) {
+            int pend = GetPrivateProfileIntW(L"PendingApply", t.iniName, -1, g_hub.iniPath.c_str());
+            if (pend != -1) t.value = (pend != 0);
+        }
+    }
+
+    g_hub.shellPillText = fullActive ? L"HKCU ShellBai Active" : L"Stock Shell (HKCU Ready)";
+    if (IsProcessElevated()) g_hub.shellPillText += L" [Admin]";
+    LayoutHubGeometry();
+}
+
+void SavePendingSelectionsForElevation() {
+    for (const auto& t : g_hub.toggles) {
+        WritePrivateProfileStringW(L"PendingApply", t.iniName, t.value ? L"1" : L"0", g_hub.iniPath.c_str());
+    }
+}
+
+void ClearPendingSelections() {
+    WritePrivateProfileStringW(L"PendingApply", nullptr, nullptr, g_hub.iniPath.c_str());
+}
+
+bool NeedsElevationForCurrentChanges() {
+    for (const auto& t : g_hub.toggles) {
+        bool changed = (t.value != t.initialValue);
+        if (t.key == ToggleKey::FullShell && changed) return true;
+        if (t.key == ToggleKey::TiWorkerManual && (changed || t.value)) return true;
+        if (t.key == ToggleKey::ManualOptionalSvcs && changed) return true;
+        if (t.serviceName != nullptr && changed) return true;
+        if (t.key == ToggleKey::RestorePoint && t.value) return true;
     }
     return false;
 }
 
-void LoadCurrentSettingsIntoUI() {
-    std::wstring hkcuShell = ReadRegString(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
-    bool isCustomShell = (hkcuShell.find(L"ShellBai.exe") != std::wstring::npos);
-
-    SendMessageW(g_hub.chkFullShell, BM_SETCHECK, isCustomShell ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkStartMenu, BM_SETCHECK, GetPrivateProfileIntW(L"Modules", L"StartMenu", 1, g_hub.iniPath.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkQuickSearch, BM_SETCHECK, GetPrivateProfileIntW(L"Modules", L"QuickSearch", 1, g_hub.iniPath.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkTrayFlyouts, BM_SETCHECK, GetPrivateProfileIntW(L"Modules", L"TrayFlyouts", 1, g_hub.iniPath.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkClipBai, BM_SETCHECK, GetPrivateProfileIntW(L"Modules", L"ClipBai", 1, g_hub.iniPath.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkTiWorkerManual, BM_SETCHECK, GetPrivateProfileIntW(L"Modules", L"TiWorkerManual", 0, g_hub.iniPath.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkDwmLowLoad, BM_SETCHECK, GetPrivateProfileIntW(L"Modules", L"DwmLowLoad", 0, g_hub.iniPath.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_hub.chkRestorePoint, BM_SETCHECK, BST_CHECKED, 0);
-
-    for (auto& svc : g_services) {
-        int val = GetPrivateProfileIntW(L"Services", svc.serviceName, 0, g_hub.iniPath.c_str());
-        SendMessageW(svc.hwndChk, BM_SETCHECK, val ? BST_CHECKED : BST_UNCHECKED, 0);
-    }
-
-    std::wstring status = isCustomShell ? L"HKCU ShellBai Active" : L"Stock Windows Shell (HKCU Ready)";
-    if (IsProcessElevated()) status += L" [Admin]";
-    SetWindowTextW(g_hub.statusPill, status.c_str());
-    if (g_hub.previewPanel) InvalidateRect(g_hub.previewPanel, nullptr, FALSE);
-}
-
 void ApplyToggles() {
-    bool needsAdmin = IsChecked(g_hub.chkFullShell) || IsChecked(g_hub.chkTiWorkerManual) || IsChecked(g_hub.chkRestorePoint);
-    for (const auto& svc : g_services) {
-        if (IsChecked(svc.hwndChk)) needsAdmin = true;
+    if (g_hub.busy) return;
+    if (NeedsElevationForCurrentChanges() && !IsProcessElevated()) {
+        int ans = MessageBoxW(g_hub.hwnd,
+            L"One or more selected changes (Shell mapping, Windows services, or Restore Point) require Administrator rights.\n\n"
+            L"Relaunch ShellBai as Administrator and apply your exact selections automatically?",
+            L"Administrator Required", MB_ICONQUESTION | MB_YESNO);
+        if (ans == IDYES) {
+            SavePendingSelectionsForElevation();
+            ShellExecuteW(g_hub.hwnd, L"runas", GetExePath().c_str(), L"--hub --apply-pending", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+            if (g_hub.hwnd && !IsShellTaskbarOpen()) DestroyWindow(g_hub.hwnd);
+        }
+        return;
     }
-    if (needsAdmin && !EnsureElevatedOrRelaunch(L"--hub")) return;
 
-    EnableWindow(g_hub.btnApply, FALSE);
-    EnableWindow(g_hub.btnRestore, FALSE);
+    g_hub.busy = true;
+    SetStatus(L"Applying changes & saving safety backup...");
 
-    bool fullShell = IsChecked(g_hub.chkFullShell);
-    bool startMenu = IsChecked(g_hub.chkStartMenu);
-    bool quickSearch = IsChecked(g_hub.chkQuickSearch);
-    bool trayFlyouts = IsChecked(g_hub.chkTrayFlyouts);
-    bool clipBai = IsChecked(g_hub.chkClipBai);
-    bool tiWorker = IsChecked(g_hub.chkTiWorkerManual);
-    bool dwmLow = IsChecked(g_hub.chkDwmLowLoad);
-    bool restorePt = IsChecked(g_hub.chkRestorePoint);
-
+    bool restorePt = GetToggleVal(ToggleKey::RestorePoint);
     CreateSafetySnapshot(restorePt);
 
-    WritePrivateProfileStringW(L"Modules", L"StartMenu", startMenu ? L"1" : L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"QuickSearch", quickSearch ? L"1" : L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"TrayFlyouts", trayFlyouts ? L"1" : L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"ClipBai", clipBai ? L"1" : L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"TiWorkerManual", tiWorker ? L"1" : L"0", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"DwmLowLoad", dwmLow ? L"1" : L"0", g_hub.iniPath.c_str());
+    for (const auto& t : g_hub.toggles) {
+        WritePrivateProfileStringW(t.iniSection, t.iniName, t.value ? L"1" : L"0", g_hub.iniPath.c_str());
+    }
 
     if (IsProcessElevated()) {
-        for (const auto& svc : g_services) {
-            bool disableIt = IsChecked(svc.hwndChk);
-            ApplyServiceToggle(svc.serviceName, disableIt);
-            WritePrivateProfileStringW(L"Services", svc.serviceName, disableIt ? L"1" : L"0", g_hub.iniPath.c_str());
+        for (const auto& t : g_hub.toggles) {
+            if (t.serviceName && (t.value != t.initialValue || t.value)) {
+                ApplyServiceState(t.serviceName, t.value);
+            }
         }
-        ApplyTiWorkerManualMode(tiWorker);
-        AppendLog(L"[OK] Service toggles & TrustedInstaller settings applied.");
+        if (auto* tOpt = FindToggle(ToggleKey::ManualOptionalSvcs); tOpt && tOpt->value != tOpt->initialValue) {
+            ApplyManualFirstOptionalServices(tOpt->value);
+        }
+        if (auto* tTi = FindToggle(ToggleKey::TiWorkerManual); tTi && (tTi->value != tTi->initialValue || tTi->value)) {
+            ApplyTiWorkerManualMode(tTi->value);
+        }
     }
 
-    ApplyDwmLowOverhead(dwmLow);
-    AppendLog(L"[OK] DWM visual preferences updated.");
+    if (auto* tVis = FindToggle(ToggleKey::VisualBestPerf); tVis && tVis->value != tVis->initialValue) {
+        ApplyVisualBestPerformance(tVis->value);
+    }
 
-    if (fullShell) {
-        WriteEmergencyDesktopScript();
-        std::wstring shellCmd = L"\"" + GetExePath() + L"\" --shell";
-        bool okMap = WriteRegString(
-            HKEY_LOCAL_MACHINE,
-            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
-            L"Shell",
-            L"USR:Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
-        bool okUsr = WriteRegString(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
-            L"Shell",
-            shellCmd);
-        if (okMap && okUsr) {
-            AppendLog(L"[OK] HKCU Shell + IniFileMapping set -> ShellBai.exe --shell");
-            MessageBoxW(g_hub.hwnd,
-                L"Settings applied!\n\nPer-user (HKCU) Shell + IniFileMapping are now set to ShellBai.exe --shell.\n"
-                L"Emergency_Restore_Windows.bat was saved to your Desktop.\n"
-                L"You can also run 'ShellBai.exe --panic' from Task Manager anytime.\n\n"
-                L"Sign out and sign back in to switch cleanly to ShellBai.",
-                L"ShellBai Hub", MB_ICONINFORMATION | MB_OK);
+    if (auto* tShell = FindToggle(ToggleKey::FullShell); tShell && tShell->value != tShell->initialValue) {
+        if (tShell->value) {
+            WriteEmergencyDesktopScript();
+            std::wstring shellCmd = L"\"" + GetExePath() + L"\" --shell";
+            bool okAuto = WriteDwordValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"AutoRestartShell", 0);
+            bool okMap = WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
+                                        L"Shell", L"USR:Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+            bool okUsr = WriteRegString(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell", shellCmd);
+            if (okAuto && okMap && okUsr) {
+                // Live switch: kill stock explorer.exe (won't auto-respawn now that AutoRestartShell=0) and launch ShellBai taskbar
+                TerminateProcessesByName(L"explorer.exe");
+                OpenShellTaskbar();
+                MessageBoxW(g_hub.hwnd,
+                    L"Full Shell Replacement is now LIVE!\n\n"
+                    L"- Stock explorer.exe has been stopped (AutoRestartShell=0).\n"
+                    L"- HKCU + IniFileMapping set to ShellBai.exe --shell for future logins.\n"
+                    L"- Emergency_Restore_Windows.bat was saved to your Desktop.\n\n"
+                    L"Verify in Task Manager: explorer.exe is no longer running.",
+                    L"ShellBai", MB_ICONINFORMATION | MB_OK);
+            }
         } else {
-            AppendLog(L"[ERROR] Failed to write Shell or IniFileMapping registry keys.");
+            WriteDwordValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"AutoRestartShell", 1);
+            DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
+            WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
+                           L"Shell", L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+            if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            }
         }
-    } else {
-        DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
-        WriteRegString(
-            HKEY_LOCAL_MACHINE,
-            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
-            L"Shell",
-            L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
-        AppendLog(L"[OK] HKCU Shell & IniFileMapping restored to stock explorer.exe.");
     }
 
+    ClearPendingSelections();
     if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
         PostMessageW(bar, WM_SHELLBAI_IPC, IPC_RELOAD_CONFIG, 0);
     }
 
-    LoadCurrentSettingsIntoUI();
-    EnableWindow(g_hub.btnApply, TRUE);
-    EnableWindow(g_hub.btnRestore, TRUE);
+    LoadSettingsFromSystemAndIni(false);
     UpdateRamComparison();
+    g_hub.busy = false;
+    SetStatus(restorePt ? L"Applied with System Restore Point & registry backup." : L"Applied cleanly (registry backup saved, Restore Point skipped).");
 }
 
-LRESULT CALLBACK PreviewPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_PAINT) {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        int w = rc.right, h = rc.bottom;
+void DrawRoundedRect(HDC hdc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(hdc, br);
+    HGDIOBJ op = SelectObject(hdc, pen);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
 
-        HBRUSH bg = CreateSolidBrush(RGB(16, 42, 74));
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg);
+void PaintHub(HWND hwnd, HDC hdc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
 
-        HBRUSH accent = CreateSolidBrush(RGB(22, 74, 128));
-        RECT panelGlow{w / 3, 0, w, h};
-        FillRect(hdc, &panelGlow, accent);
-        DeleteObject(accent);
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-        RECT expRc{44, 18, w - 44, h - 42};
-        HBRUSH whiteBr = CreateSolidBrush(RGB(255, 255, 255));
-        FillRect(hdc, &expRc, whiteBr);
-        DeleteObject(whiteBr);
+    const auto& pal = Palette();
+    HBRUSH bgBr = CreateSolidBrush(pal.bg);
+    FillRect(mem, &rc, bgBr);
+    DeleteObject(bgBr);
 
-        RECT expTitle{expRc.left, expRc.top, expRc.right, expRc.top + 18};
-        HBRUSH titleBr = CreateSolidBrush(RGB(240, 244, 248));
-        FillRect(hdc, &expTitle, titleBr);
-        DeleteObject(titleBr);
+    SetBkMode(mem, TRANSPARENT);
 
-        RECT expSide{expRc.left, expRc.top + 18, expRc.left + 64, expRc.bottom};
-        HBRUSH sideBr = CreateSolidBrush(RGB(248, 250, 252));
-        FillRect(hdc, &expSide, sideBr);
-        DeleteObject(sideBr);
+    // Header icon + title + status pill
+    if (g_hub.hAppIcon) DrawIconEx(mem, 16, 10, g_hub.hAppIcon, 24, 24, 0, nullptr, DI_NORMAL);
+    SelectObject(mem, g_hub.hTitleFont);
+    SetTextColor(mem, pal.text);
+    RECT titleRc{48, 10, 210, 34};
+    DrawTextW(mem, L"ShellBai v" SHELLBAI_VERSION_W, -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        SetBkMode(hdc, TRANSPARENT);
-        SelectObject(hdc, g_hub.hSmallFont);
-        SetTextColor(hdc, RGB(30, 41, 59));
-        TextOutW(hdc, expRc.left + 8, expRc.top + 3, L"ExplorerBai (Single Process) [This PC | +]", 42);
-        TextOutW(hdc, expSide.left + 6, expSide.top + 8, L"Quick access", 12);
-        TextOutW(hdc, expSide.left + 6, expSide.top + 24, L"This PC", 7);
-        TextOutW(hdc, expSide.right + 10, expSide.top + 8, L"Name                  Size", 26);
-        TextOutW(hdc, expSide.right + 10, expSide.top + 26, L"Documents             Folder", 28);
-        TextOutW(hdc, expSide.right + 10, expSide.top + 42, L"Downloads             Folder", 28);
+    RECT pillRc{204, 11, 435, 33};
+    DrawRoundedRect(mem, pillRc, 12, pal.card, pal.cardBorder);
+    SelectObject(mem, g_hub.hSmallFont);
+    SetTextColor(mem, pal.accent);
+    DrawTextW(mem, g_hub.shellPillText.c_str(), -1, &pillRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        if (IsChecked(g_hub.chkClipBai)) {
-            RECT clipRc{w - 135, h - 108, w - 12, h - 32};
-            HBRUSH clipBr = CreateSolidBrush(RGB(250, 252, 255));
-            FillRect(hdc, &clipRc, clipBr);
-            DeleteObject(clipBr);
-            FrameRect(hdc, &clipRc, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
-            SetTextColor(hdc, RGB(0, 120, 215));
-            TextOutW(hdc, clipRc.left + 6, clipRc.top + 4, L"ClipBai (Ctrl+Shift+B)", 22);
-            SetTextColor(hdc, RGB(60, 60, 60));
-            TextOutW(hdc, clipRc.left + 6, clipRc.top + 22, L"- Recent clip #1", 16);
-            TextOutW(hdc, clipRc.left + 6, clipRc.top + 38, L"- Recent clip #2", 16);
-        }
+    // Top divider
+    HPEN divPen = CreatePen(PS_SOLID, 1, pal.cardBorder);
+    HGDIOBJ oldPen = SelectObject(mem, divPen);
+    MoveToEx(mem, 0, TITLEBAR_H, nullptr);
+    LineTo(mem, w, TITLEBAR_H);
+    SelectObject(mem, oldPen);
+    DeleteObject(divPen);
 
-        RECT barRc{0, h - 26, w, h};
-        HBRUSH barBr = CreateSolidBrush(RGB(22, 34, 52));
-        FillRect(hdc, &barRc, barBr);
-        DeleteObject(barBr);
+    // Column cards
+    DrawRoundedRect(mem, {16, 56, 386, 408}, 12, pal.card, pal.cardBorder);
+    DrawRoundedRect(mem, {394, 56, 764, 444}, 12, pal.card, pal.cardBorder);
 
-        int bx = 6;
-        auto drawBarChip = [&](const wchar_t* txt, int cw, COLORREF col) {
-            RECT r{bx, h - 22, bx + cw, h - 4};
-            HBRUSH b = CreateSolidBrush(col);
-            FillRect(hdc, &r, b);
-            DeleteObject(b);
-            SetTextColor(hdc, RGB(240, 248, 255));
-            DrawTextW(hdc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            bx += cw + 4;
-        };
+    SelectObject(mem, g_hub.hBoldFont);
+    SetTextColor(mem, pal.accent);
+    RECT h1{28, 64, 370, 84};
+    DrawTextW(mem, L"SHELL & VISUAL MODULES", -1, &h1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT h2{406, 64, 750, 84};
+    DrawTextW(mem, L"SERVICES & SYSTEM LIGHTENING", -1, &h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        if (IsChecked(g_hub.chkStartMenu)) drawBarChip(L"Start", 38, RGB(0, 130, 210));
-        if (IsChecked(g_hub.chkQuickSearch)) drawBarChip(L"Search", 44, RGB(40, 58, 82));
-        drawBarChip(L"Files", 36, RGB(40, 58, 82));
-        if (IsChecked(g_hub.chkClipBai)) drawBarChip(L"Clip", 32, RGB(40, 58, 82));
+    // Toggles with custom pill switches
+    for (size_t i = 0; i < g_hub.toggles.size(); ++i) {
+        const auto& t = g_hub.toggles[i];
+        bool hov = (static_cast<int>(i) == g_hub.hoverToggle);
+        if (hov) DrawRoundedRect(mem, t.rc, 8, pal.btnBg, pal.cardBorder);
 
-        if (IsChecked(g_hub.chkTrayFlyouts)) {
-            RECT trayRc{w - 110, h - 22, w - 6, h - 4};
-            SetTextColor(hdc, RGB(215, 230, 245));
-            DrawTextW(hdc, L"Net | Vol | 19:00", -1, &trayRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
+        // Pill switch on left
+        RECT sw{t.rc.left + 8, t.rc.top + 10, t.rc.left + 44, t.rc.top + 30};
+        DrawRoundedRect(mem, sw, 18, t.value ? pal.accent : pal.pillOff, t.value ? pal.accent : pal.pillOff);
+        int knobX = t.value ? (sw.right - 17) : (sw.left + 3);
+        DrawRoundedRect(mem, {knobX, sw.top + 3, knobX + 14, sw.top + 17}, 14, RGB(255, 255, 255), RGB(255, 255, 255));
 
-        FrameRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
-        EndPaint(hwnd, &ps);
-        return 0;
+        SelectObject(mem, g_hub.hBoldFont);
+        SetTextColor(mem, pal.text);
+        RECT tr{t.rc.left + 54, t.rc.top + 4, t.rc.right - 6, t.rc.top + 21};
+        DrawTextW(mem, t.title, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(mem, g_hub.hSmallFont);
+        SetTextColor(mem, pal.muted);
+        RECT sr{t.rc.left + 54, t.rc.top + 21, t.rc.right - 6, t.rc.bottom - 2};
+        DrawTextW(mem, t.subtitle, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+
+    // Live RAM comparison bar (compact card under left column)
+    RECT ramCard{16, 416, 386, 488};
+    DrawRoundedRect(mem, ramCard, 10, pal.card, pal.cardBorder);
+    wchar_t ramLine[128]{};
+    swprintf_s(ramLine, L"RAM: Stock %.0f MB  vs  ShellBai %.1f MB", g_hub.stockMB, g_hub.suiteMB);
+    SelectObject(mem, g_hub.hBoldFont);
+    SetTextColor(mem, pal.text);
+    RECT rl{28, 424, 374, 444};
+    DrawTextW(mem, ramLine, -1, &rl, DT_LEFT | DT_SINGLELINE);
+
+    RECT track{28, 452, 374, 464};
+    DrawRoundedRect(mem, track, 6, pal.barTrack, pal.barTrack);
+    double ratio = (g_hub.stockMB > 1.0) ? std::clamp(g_hub.suiteMB / g_hub.stockMB, 0.04, 1.0) : 0.08;
+    RECT fill{track.left, track.top, track.left + static_cast<int>((track.right - track.left) * ratio), track.bottom};
+    DrawRoundedRect(mem, fill, 6, pal.accent, pal.accent);
+
+    SelectObject(mem, g_hub.hSmallFont);
+    SetTextColor(mem, pal.muted);
+    RECT rSub{28, 468, 374, 484};
+    DrawTextW(mem, L"Real-time working set comparison (auto-refreshes every 2s)", -1, &rSub, DT_LEFT | DT_SINGLELINE);
+
+    // Compact status strip under right column
+    RECT stCard{394, 452, 764, 488};
+    DrawRoundedRect(mem, stCard, 10, pal.card, pal.cardBorder);
+    SelectObject(mem, g_hub.hSmallFont);
+    SetTextColor(mem, pal.muted);
+    RECT stTxt{406, 456, 754, 484};
+    DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // Action buttons
+    for (size_t i = 0; i < g_hub.buttons.size(); ++i) {
+        const auto& b = g_hub.buttons[i];
+        bool hov = (static_cast<int>(i) == g_hub.hoverButton);
+        COLORREF fillCol = b.primary ? (hov ? pal.accentHover : pal.accent)
+                         : (b.danger ? (hov ? pal.dangerHover : pal.dangerBg)
+                                     : (hov ? pal.btnHover : pal.btnBg));
+        COLORREF borderCol = (b.primary || b.danger) ? fillCol : pal.cardBorder;
+        DrawRoundedRect(mem, b.rc, 8, fillCol, borderCol);
+
+        SelectObject(mem, (b.primary || b.danger) ? g_hub.hBoldFont : g_hub.hFont);
+        SetTextColor(mem, (b.primary || b.danger) ? RGB(255, 255, 255) : pal.text);
+        RECT tr = b.rc;
+        DrawTextW(mem, b.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Outer frameless rounded border
+    HPEN outPen = CreatePen(PS_SOLID, 1, pal.cardBorder);
+    HGDIOBJ op2 = SelectObject(mem, outPen);
+    HGDIOBJ ob2 = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    RoundRect(mem, 0, 0, w, h, 14, 14);
+    SelectObject(mem, ob2);
+    SelectObject(mem, op2);
+    DeleteObject(outPen);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+void HandleHubButtonClick(HWND hwnd, ActionId id) {
+    switch (id) {
+        case ActionId::ThemeToggle:
+            g_hub.darkMode = !g_hub.darkMode;
+            WritePrivateProfileStringW(L"UI", L"DarkTheme", g_hub.darkMode ? L"1" : L"0", g_hub.iniPath.c_str());
+            LayoutHubGeometry();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case ActionId::MinimizeBtn: ShowWindow(hwnd, SW_MINIMIZE); break;
+        case ActionId::CloseBtn: DestroyWindow(hwnd); break;
+        case ActionId::OpenExplorer: OpenExplorerWindow(); break;
+        case ActionId::OpenReg: OpenRegWindow(); break;
+        case ActionId::PreviewShell: OpenShellTaskbar(); break;
+        case ActionId::OpenBackups: {
+            std::error_code ec;
+            fs::create_directories(g_hub.backupRoot, ec);
+            OpenExplorerAtPath(g_hub.backupRoot);
+            break;
+        }
+        case ActionId::ApplyBtn:
+            ApplyToggles();
+            break;
+        case ActionId::RestoreBtn:
+            if (!IsProcessElevated()) {
+                if (MessageBoxW(hwnd, L"Restoring stock Windows services and shell requires Administrator rights.\nRelaunch as Administrator?", L"Restore Stock", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                    ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--panic", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                }
+            } else {
+                RunPanicRestore(false);
+                LoadSettingsFromSystemAndIni(false);
+                UpdateRamComparison();
+                SetStatus(L"Stock Windows Explorer, visuals, and services restored.");
+            }
+            break;
+        case ActionId::UpdateBtn:
+            if (g_hub.pendingUpdate.success && g_hub.pendingUpdate.updateAvailable) {
+                std::wstring prompt = L"Download and install ShellBai " + g_hub.pendingUpdate.latestTag + L" now?\nShellBai will restart automatically.";
+                if (MessageBoxW(hwnd, prompt.c_str(), L"ShellBai Auto-Updater", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                    g_hub.updateBtnText = L"Updating...";
+                    LayoutHubGeometry();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    std::wstring err;
+                    if (DownloadAndInstallUpdate(hwnd, g_hub.pendingUpdate, IsShellTaskbarOpen(), err)) {
+                        PostQuitMessage(0);
+                    } else {
+                        MessageBoxW(hwnd, err.c_str(), L"Update Failed", MB_ICONERROR | MB_OK);
+                        g_hub.updateBtnText = L"Retry Update";
+                        LayoutHubGeometry();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            } else {
+                g_hub.updateBtnText = L"Checking...";
+                LayoutHubGeometry();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                StartAsyncUpdateCheck(hwnd);
+            }
+            break;
+        case ActionId::None: break;
+    }
 }
 
 LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_hub.hwnd = hwnd;
-            HINSTANCE hInst = GetModuleHandleW(nullptr);
-            g_hub.hBgBrush = CreateSolidBrush(RGB(246, 248, 250));
+            AllowIpcMessages(hwnd);
+            g_hub.hAppIcon = LoadAppIcon(false);
 
-            NONCLIENTMETRICSW ncm{};
-            ncm.cbSize = sizeof(ncm);
+            NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
             if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
                 g_hub.hFont = CreateFontIndirectW(&ncm.lfMessageFont);
-                LOGFONTW lfBold = ncm.lfMessageFont; lfBold.lfWeight = FW_SEMIBOLD;
-                g_hub.hBoldFont = CreateFontIndirectW(&lfBold);
-                LOGFONTW lfTitle = ncm.lfMessageFont; lfTitle.lfWeight = FW_BOLD; lfTitle.lfHeight = -15;
-                g_hub.hTitleFont = CreateFontIndirectW(&lfTitle);
-                LOGFONTW lfSmall = ncm.lfMessageFont; lfSmall.lfHeight = -11;
-                g_hub.hSmallFont = CreateFontIndirectW(&lfSmall);
+                LOGFONTW lfB = ncm.lfMessageFont; lfB.lfWeight = FW_SEMIBOLD;
+                g_hub.hBoldFont = CreateFontIndirectW(&lfB);
+                LOGFONTW lfT = ncm.lfMessageFont; lfT.lfWeight = FW_BOLD; lfT.lfHeight = -16;
+                g_hub.hTitleFont = CreateFontIndirectW(&lfT);
+                LOGFONTW lfS = ncm.lfMessageFont; lfS.lfHeight = -11;
+                g_hub.hSmallFont = CreateFontIndirectW(&lfS);
             } else {
                 g_hub.hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-                g_hub.hBoldFont = g_hub.hFont;
-                g_hub.hTitleFont = g_hub.hFont;
-                g_hub.hSmallFont = g_hub.hFont;
+                g_hub.hBoldFont = g_hub.hTitleFont = g_hub.hSmallFont = g_hub.hFont;
             }
 
             SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, HUB_W + 1, HUB_H + 1, 14, 14), TRUE);
             DWORD cornerPref = 2;
             DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
 
-            HWND hTitle = CreateWindowExW(0, L"STATIC", L"ShellBai v" SHELLBAI_VERSION_W,
-                WS_CHILD | WS_VISIBLE, 16, 11, 145, 20, hwnd, nullptr, hInst, nullptr);
-            SendMessageW(hTitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hTitleFont), TRUE);
-
-            g_hub.statusPill = CreateWindowExW(0, L"STATIC", L"Stock Windows Shell (HKCU Ready)",
-                WS_CHILD | WS_VISIBLE, 165, 13, 300, 18, hwnd, nullptr, hInst, nullptr);
-            SendMessageW(g_hub.statusPill, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hSmallFont), TRUE);
-
-            g_hub.btnUpdate = CreateWindowExW(0, L"BUTTON", L"Check Updates", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                HUB_W - 210, 7, 130, 26, hwnd, ToMenuId(ID_BTN_CHECK_UPDATE), hInst, nullptr);
-            HWND btnMin = CreateWindowExW(0, L"BUTTON", L"-", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                HUB_W - 72, 7, 30, 26, hwnd, ToMenuId(ID_BTN_MINIMIZE), hInst, nullptr);
-            HWND btnCls = CreateWindowExW(0, L"BUTTON", L"X", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                HUB_W - 38, 7, 30, 26, hwnd, ToMenuId(ID_BTN_CLOSE), hInst, nullptr);
-            SendMessageW(g_hub.btnUpdate, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hSmallFont), TRUE);
-            SendMessageW(btnMin, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hBoldFont), TRUE);
-            SendMessageW(btnCls, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hBoldFont), TRUE);
-
-            HWND lblMod = CreateWindowExW(0, L"STATIC", L"SHELL MODULES (SINGLE PROCESS)",
-                WS_CHILD | WS_VISIBLE, 18, 52, 360, 18, hwnd, nullptr, hInst, nullptr);
-            SendMessageW(lblMod, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hBoldFont), TRUE);
-
-            g_hub.chkFullShell = CreateWindowExW(0, L"BUTTON", L"Full Shell Replacement (HKCU current user)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 74, 370, 22, hwnd, ToMenuId(ID_CHK_FULL_SHELL), hInst, nullptr);
-            g_hub.chkStartMenu = CreateWindowExW(0, L"BUTTON", L"Win32 Start Menu (replaces StartMenuExperienceHost)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 98, 370, 22, hwnd, ToMenuId(ID_CHK_START_MENU), hInst, nullptr);
-            g_hub.chkQuickSearch = CreateWindowExW(0, L"BUTTON", L"Win32 Quick Search (Ctrl+Space)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 122, 370, 22, hwnd, ToMenuId(ID_CHK_QUICK_SEARCH), hInst, nullptr);
-            g_hub.chkTrayFlyouts = CreateWindowExW(0, L"BUTTON", L"Win32 Tray Flyouts (Volume, Clock, Network)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 146, 370, 22, hwnd, ToMenuId(ID_CHK_TRAY_FLYOUTS), hInst, nullptr);
-            g_hub.chkClipBai = CreateWindowExW(0, L"BUTTON", L"ClipBai Clipboard History (Ctrl+Shift+B)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 170, 370, 22, hwnd, ToMenuId(ID_CHK_CLIPBAI), hInst, nullptr);
-
-            HWND lblSvc = CreateWindowExW(0, L"STATIC", L"BACKGROUND SERVICES & OPTIMIZATIONS (REVERSIBLE)",
-                WS_CHILD | WS_VISIBLE, 18, 204, 380, 18, hwnd, nullptr, hInst, nullptr);
-            SendMessageW(lblSvc, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hBoldFont), TRUE);
-
-            int sy = 226;
-            for (auto& svc : g_services) {
-                svc.hwndChk = CreateWindowExW(0, L"BUTTON", svc.label,
-                    WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, sy, 370, 22, hwnd, ToMenuId(svc.checkboxId), hInst, nullptr);
-                SendMessageW(svc.hwndChk, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hFont), TRUE);
-                sy += 24;
-            }
-
-            g_hub.chkTiWorkerManual = CreateWindowExW(0, L"BUTTON", L"TrustedInstaller Manual (stop TiWorker spikes)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, sy, 370, 22, hwnd, ToMenuId(ID_CHK_TIWORKER_MANUAL), hInst, nullptr);
-            sy += 24;
-            g_hub.chkDwmLowLoad = CreateWindowExW(0, L"BUTTON", L"DWM Low-Overhead Visuals (animations/Peek off)",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, sy, 370, 22, hwnd, ToMenuId(ID_CHK_DWM_LOW_LOAD), hInst, nullptr);
-            sy += 28;
-            g_hub.chkRestorePoint = CreateWindowExW(0, L"BUTTON", L"Create Windows System Restore Point before Apply",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, sy, 370, 22, hwnd, ToMenuId(ID_CHK_RESTORE_POINT), hInst, nullptr);
-
-            HWND lblPrev = CreateWindowExW(0, L"STATIC", L"LIVE LAYOUT PREVIEW (UPDATES WITH TOGGLES)",
-                WS_CHILD | WS_VISIBLE, 412, 52, 430, 18, hwnd, nullptr, hInst, nullptr);
-            SendMessageW(lblPrev, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hBoldFont), TRUE);
-
-            g_hub.previewPanel = CreateWindowExW(0, L"ShellBaiPreviewCanvas", L"",
-                WS_CHILD | WS_VISIBLE, 412, 74, 430, 210, hwnd, ToMenuId(ID_PREVIEW_PANEL), hInst, nullptr);
-
-            HWND lblRam = CreateWindowExW(0, L"STATIC", L"LIVE RAM COMPARISON (REAL WORKING SET)",
-                WS_CHILD | WS_VISIBLE, 412, 296, 430, 18, hwnd, nullptr, hInst, nullptr);
-            SendMessageW(lblRam, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hBoldFont), TRUE);
-
-            g_hub.ramStockLabel = CreateWindowExW(0, L"STATIC", L"Stock Windows Shell Processes:  measuring...",
-                WS_CHILD | WS_VISIBLE, 412, 318, 430, 18, hwnd, nullptr, hInst, nullptr);
-            g_hub.ramSuiteLabel = CreateWindowExW(0, L"STATIC", L"ShellBai Single Process:        measuring...",
-                WS_CHILD | WS_VISIBLE, 412, 338, 430, 18, hwnd, nullptr, hInst, nullptr);
-            g_hub.ramDeltaLabel = CreateWindowExW(0, L"STATIC", L"Measured Difference: ...",
-                WS_CHILD | WS_VISIBLE, 412, 358, 430, 18, hwnd, nullptr, hInst, nullptr);
-
-            g_hub.editLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                412, 386, 430, 156, hwnd, ToMenuId(ID_EDIT_LOG), hInst, nullptr);
-
-            HWND btnExp = CreateWindowExW(0, L"BUTTON", L"ExplorerBai", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                18, HUB_H - 46, 100, 30, hwnd, ToMenuId(ID_BTN_LAUNCH_EXPLORER), hInst, nullptr);
-            HWND btnReg = CreateWindowExW(0, L"BUTTON", L"RegBai", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                126, HUB_H - 46, 86, 30, hwnd, ToMenuId(ID_BTN_LAUNCH_REG), hInst, nullptr);
-            HWND btnBkp = CreateWindowExW(0, L"BUTTON", L"Backups", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                220, HUB_H - 46, 86, 30, hwnd, ToMenuId(ID_BTN_OPEN_BACKUPS), hInst, nullptr);
-
-            HWND btnPrev = CreateWindowExW(0, L"BUTTON", L"Preview Shell", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                412, HUB_H - 46, 126, 30, hwnd, ToMenuId(ID_BTN_PREVIEW_SHELL), hInst, nullptr);
-            g_hub.btnApply = CreateWindowExW(0, L"BUTTON", L"Apply & Snapshot", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                546, HUB_H - 46, 144, 30, hwnd, ToMenuId(ID_BTN_APPLY), hInst, nullptr);
-            g_hub.btnRestore = CreateWindowExW(0, L"BUTTON", L"Restore Stock", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                698, HUB_H - 46, 144, 30, hwnd, ToMenuId(ID_BTN_RESTORE_STOCK), hInst, nullptr);
-
-            HWND fontList[] = {
-                g_hub.chkFullShell, g_hub.chkStartMenu, g_hub.chkQuickSearch, g_hub.chkTrayFlyouts,
-                g_hub.chkClipBai, g_hub.chkTiWorkerManual, g_hub.chkDwmLowLoad, g_hub.chkRestorePoint,
-                g_hub.ramStockLabel, g_hub.ramSuiteLabel, g_hub.ramDeltaLabel, g_hub.editLog,
-                btnExp, btnReg, btnBkp, btnPrev, g_hub.btnApply, g_hub.btnRestore
-            };
-            for (HWND c : fontList) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_hub.hFont), TRUE);
-
-            LoadCurrentSettingsIntoUI();
+            auto* autoApplyFlag = reinterpret_cast<bool*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            bool autoApply = autoApplyFlag && *autoApplyFlag;
+            LoadSettingsFromSystemAndIni(autoApply);
             UpdateRamComparison();
             SetTimer(hwnd, TIMER_RAM_ID, 2000, nullptr);
-            AppendLog(L"[READY] ShellBai v" SHELLBAI_VERSION_W L" single-process Hub loaded.");
             StartAsyncUpdateCheck(hwnd);
+
+            if (autoApply) {
+                PostMessageW(hwnd, WM_APP + 55, 0, 0);
+            }
             return 0;
         }
 
-        case WM_SHELLBAI_IPC: {
+        case WM_APP + 55:
+            ApplyToggles();
+            return 0;
+
+        case WM_SHELLBAI_IPC:
             if (wp == IPC_OPEN_HUB) { ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); }
             else if (wp == IPC_OPEN_SHELL) OpenShellTaskbar();
             else if (wp == IPC_OPEN_EXPLORER) OpenExplorerWindow();
             else if (wp == IPC_OPEN_REG) OpenRegWindow();
             return 0;
-        }
 
         case WM_SHELLBAI_UPDATE_RESULT: {
-            auto* res = reinterpret_cast<UpdateCheckResult*>(lp);
-            if (res) {
+            if (auto* res = reinterpret_cast<UpdateCheckResult*>(lp)) {
                 g_hub.pendingUpdate = *res;
                 if (res->success && res->updateAvailable) {
-                    std::wstring btnTxt = L"Update to " + res->latestTag;
-                    SetWindowTextW(g_hub.btnUpdate, btnTxt.c_str());
-                    AppendLog(L"[UPDATE] New version available on GitHub: " + res->latestTag);
+                    g_hub.updateBtnText = L"Update " + res->latestTag;
+                    SetStatus(L"New version available on GitHub: " + res->latestTag);
                 } else if (res->success) {
-                    SetWindowTextW(g_hub.btnUpdate, L"Up to Date");
-                    AppendLog(L"[UPDATE] Running latest version (v" SHELLBAI_VERSION_W L").");
+                    g_hub.updateBtnText = L"Up to Date";
                 } else {
-                    SetWindowTextW(g_hub.btnUpdate, L"Check Updates");
-                    AppendLog(L"[UPDATE] " + res->errorMessage);
+                    g_hub.updateBtnText = L"Check Updates";
                 }
-                EnableWindow(g_hub.btnUpdate, TRUE);
+                LayoutHubGeometry();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 delete res;
             }
             return 0;
@@ -778,94 +916,69 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCHITTEST: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &pt);
-            if (pt.y >= 0 && pt.y < TITLEBAR_H && pt.x < HUB_W - 220) return HTCAPTION;
+            if (pt.y >= 0 && pt.y < TITLEBAR_H && pt.x < HUB_W - 280) return HTCAPTION;
             return HTCLIENT;
         }
+
+        case WM_ERASEBKGND:
+            return 1;
 
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, g_hub.hBgBrush);
-
-            HPEN pen = CreatePen(PS_SOLID, 1, RGB(215, 222, 230));
-            HGDIOBJ oldPen = SelectObject(hdc, pen);
-            MoveToEx(hdc, 0, TITLEBAR_H, nullptr);
-            LineTo(hdc, rc.right, TITLEBAR_H);
-
-            HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            RoundRect(hdc, 0, 0, rc.right, rc.bottom, 14, 14);
-            SelectObject(hdc, oldBr);
-            SelectObject(hdc, oldPen);
-            DeleteObject(pen);
+            PaintHub(hwnd, hdc);
             EndPaint(hwnd, &ps);
             return 0;
         }
 
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN: {
-            HDC hdc = reinterpret_cast<HDC>(wp);
-            SetBkColor(hdc, RGB(246, 248, 250));
-            SetTextColor(hdc, RGB(28, 36, 48));
-            return reinterpret_cast<LRESULT>(g_hub.hBgBrush);
+        case WM_MOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int newHT = -1, newHB = -1;
+            for (size_t i = 0; i < g_hub.toggles.size(); ++i) {
+                if (PtInRect(&g_hub.toggles[i].rc, pt)) { newHT = static_cast<int>(i); break; }
+            }
+            for (size_t i = 0; i < g_hub.buttons.size(); ++i) {
+                if (PtInRect(&g_hub.buttons[i].rc, pt)) { newHB = static_cast<int>(i); break; }
+            }
+            if (newHT != g_hub.hoverToggle || newHB != g_hub.hoverButton) {
+                g_hub.hoverToggle = newHT;
+                g_hub.hoverButton = newHB;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            if (g_hub.hoverToggle != -1 || g_hub.hoverButton != -1) {
+                g_hub.hoverToggle = -1;
+                g_hub.hoverButton = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            for (auto& t : g_hub.toggles) {
+                if (PtInRect(&t.rc, pt)) {
+                    t.value = !t.value;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            for (const auto& b : g_hub.buttons) {
+                if (PtInRect(&b.rc, pt)) {
+                    HandleHubButtonClick(hwnd, b.id);
+                    return 0;
+                }
+            }
+            return 0;
         }
 
         case WM_TIMER:
             if (wp == TIMER_RAM_ID) UpdateRamComparison();
             return 0;
-
-        case WM_COMMAND: {
-            int id = LOWORD(wp);
-            if (id >= ID_CHK_FULL_SHELL && id <= ID_CHK_RESTORE_POINT) {
-                if (g_hub.previewPanel) InvalidateRect(g_hub.previewPanel, nullptr, FALSE);
-                return 0;
-            }
-            switch (id) {
-                case ID_BTN_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); return 0;
-                case ID_BTN_CLOSE: DestroyWindow(hwnd); return 0;
-                case ID_BTN_APPLY: ApplyToggles(); return 0;
-                case ID_BTN_RESTORE_STOCK:
-                    if (EnsureElevatedOrRelaunch(L"--hub")) {
-                        RunPanicRestore(false);
-                        LoadCurrentSettingsIntoUI();
-                        UpdateRamComparison();
-                    }
-                    return 0;
-                case ID_BTN_LAUNCH_EXPLORER: OpenExplorerWindow(); return 0;
-                case ID_BTN_LAUNCH_REG: OpenRegWindow(); return 0;
-                case ID_BTN_PREVIEW_SHELL: OpenShellTaskbar(); return 0;
-                case ID_BTN_OPEN_BACKUPS: {
-                    std::error_code ec;
-                    fs::create_directories(g_hub.backupRoot, ec);
-                    ShellExecuteW(hwnd, L"open", g_hub.backupRoot.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                    return 0;
-                }
-                case ID_BTN_CHECK_UPDATE: {
-                    if (g_hub.pendingUpdate.success && g_hub.pendingUpdate.updateAvailable) {
-                        std::wstring prompt = L"Download and install ShellBai " + g_hub.pendingUpdate.latestTag + L" now?\nShellBai will restart automatically.";
-                        if (MessageBoxW(hwnd, prompt.c_str(), L"ShellBai Auto-Updater", MB_ICONQUESTION | MB_YESNO) == IDYES) {
-                            EnableWindow(g_hub.btnUpdate, FALSE);
-                            SetWindowTextW(g_hub.btnUpdate, L"Updating...");
-                            std::wstring err;
-                            if (DownloadAndInstallUpdate(hwnd, g_hub.pendingUpdate, IsShellTaskbarOpen(), err)) {
-                                PostQuitMessage(0);
-                            } else {
-                                MessageBoxW(hwnd, err.c_str(), L"Update Failed", MB_ICONERROR | MB_OK);
-                                SetWindowTextW(g_hub.btnUpdate, L"Retry Update");
-                                EnableWindow(g_hub.btnUpdate, TRUE);
-                            }
-                        }
-                    } else {
-                        EnableWindow(g_hub.btnUpdate, FALSE);
-                        SetWindowTextW(g_hub.btnUpdate, L"Checking...");
-                        StartAsyncUpdateCheck(hwnd);
-                    }
-                    return 0;
-                }
-            }
-            break;
-        }
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_RAM_ID);
@@ -873,7 +986,6 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_hub.hBoldFont) { DeleteObject(g_hub.hBoldFont); g_hub.hBoldFont = nullptr; }
             if (g_hub.hTitleFont) { DeleteObject(g_hub.hTitleFont); g_hub.hTitleFont = nullptr; }
             if (g_hub.hSmallFont) { DeleteObject(g_hub.hSmallFont); g_hub.hSmallFont = nullptr; }
-            if (g_hub.hBgBrush) { DeleteObject(g_hub.hBgBrush); g_hub.hBgBrush = nullptr; }
             g_hub.hwnd = nullptr;
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
@@ -886,63 +998,61 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void RunPanicRestore(bool silent) {
     InitHubPaths();
+    InitToggleDefinitions();
     if (!silent) {
         int ans = MessageBoxW(g_hub.hwnd,
-            L"Restore stock Windows Explorer (HKCU/HKLM), revert all service toggles, and restore DWM defaults?",
+            L"Restore stock Windows Explorer (HKCU + IniFileMapping), visual effects, and all modified services?",
             L"Restore Stock Windows", MB_ICONQUESTION | MB_YESNO);
         if (ans != IDYES) return;
     }
 
     DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
-    WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot", L"Shell", L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+    WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
+                   L"Shell", L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+    WriteDwordValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"AutoRestartShell", 1);
     WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell", L"explorer.exe");
 
-    for (const auto& svc : g_services) {
-        ApplyServiceToggle(svc.serviceName, false);
-        WritePrivateProfileStringW(L"Services", svc.serviceName, L"0", g_hub.iniPath.c_str());
+    for (const auto& t : g_hub.toggles) {
+        if (t.serviceName) {
+            ApplyServiceState(t.serviceName, false);
+            WritePrivateProfileStringW(t.iniSection, t.iniName, L"0", g_hub.iniPath.c_str());
+        }
     }
-    ApplyDwmLowOverhead(false);
+    ApplyManualFirstOptionalServices(false);
+    ApplyVisualBestPerformance(false);
     ApplyTiWorkerManualMode(false);
 
-    WritePrivateProfileStringW(L"Modules", L"StartMenu", L"1", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"QuickSearch", L"1", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"TrayFlyouts", L"1", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"ClipBai", L"1", g_hub.iniPath.c_str());
-    WritePrivateProfileStringW(L"Modules", L"DwmLowLoad", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"FullShell", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"VisualBestPerf", L"0", g_hub.iniPath.c_str());
     WritePrivateProfileStringW(L"Modules", L"TiWorkerManual", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"ManualOptSvcs", L"0", g_hub.iniPath.c_str());
+    ClearPendingSelections();
 
     ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-    if (!silent && g_hub.hwnd) AppendLog(L"[OK] Stock Windows Explorer and original services restored.");
 }
 
 bool IsHubWindowOpen() {
     return g_hub.hwnd != nullptr && IsWindow(g_hub.hwnd);
 }
 
-void OpenHubWindow() {
+void OpenHubWindow(bool autoApplyPending) {
     InitHubPaths();
     if (IsHubWindowOpen()) {
         ShowWindow(g_hub.hwnd, SW_RESTORE);
         SetForegroundWindow(g_hub.hwnd);
+        if (autoApplyPending) { LoadSettingsFromSystemAndIni(true); ApplyToggles(); }
         return;
     }
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW pc{};
-        pc.cbSize = sizeof(pc);
-        pc.lpfnWndProc = PreviewPanelProc;
-        pc.hInstance = hInst;
-        pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        pc.lpszClassName = L"ShellBaiPreviewCanvas";
-        RegisterClassExW(&pc);
-
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = HubWndProc;
         wc.hInstance = hInst;
-        wc.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+        wc.hIcon = LoadAppIcon(false);
+        wc.hIconSm = LoadAppIcon(true);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"ShellBaiHubWindow";
         RegisterClassExW(&wc);
@@ -951,12 +1061,13 @@ void OpenHubWindow() {
 
     int sx = (GetSystemMetrics(SM_CXSCREEN) - HUB_W) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - HUB_H) / 2;
+    bool flag = autoApplyPending;
 
     HWND hwnd = CreateWindowExW(
         0, L"ShellBaiHubWindow", L"ShellBai Hub",
         WS_POPUP | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         std::max(0, sx), std::max(0, sy), HUB_W, HUB_H,
-        nullptr, nullptr, hInst, nullptr);
+        nullptr, nullptr, hInst, &flag);
 
     if (hwnd) {
         ShowWindow(hwnd, SW_SHOW);

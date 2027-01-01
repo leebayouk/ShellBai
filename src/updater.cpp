@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -72,11 +71,9 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
     uc.lpszUrlPath = pathBuf;
     uc.dwUrlPathLength = 2048;
 
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) {
-        return false;
-    }
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSession = WinHttpOpen(L"ShellBai-Updater/1.0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"ShellBai-Updater/1.0.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return false;
 
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -84,18 +81,11 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
     WinHttpSetTimeouts(hSession, 8000, 8000, 15000, 30000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, hostBuf, uc.nPort, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
+    if (!hConnect) { WinHttpCloseHandle(hSession); return false; }
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", pathBuf, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
+    if (!hRequest) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return false; }
 
     WinHttpAddRequestHeaders(hRequest, L"Accept: application/vnd.github+json\r\n", static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
 
@@ -104,7 +94,6 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
         WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD statusSize = sizeof(outStatus);
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
         if (outStatus >= 200 && outStatus < 300) {
             DWORD avail = 0;
             while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
@@ -112,7 +101,7 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& outBody, DWORD& outSt
                 DWORD readBytes = 0;
                 if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes) || readBytes == 0) break;
                 outBody.append(chunk.data(), readBytes);
-                if (outBody.size() > 64 * 1024 * 1024) break; // 64 MB safety cap
+                if (outBody.size() > 64 * 1024 * 1024) break;
             }
             ok = true;
         }
@@ -157,10 +146,7 @@ bool ComputeSha256Hex(const std::string& bytes, std::string& outHex) {
                     outHex.clear();
                     outHex.reserve(64);
                     char buf[4]{};
-                    for (BYTE b : digest) {
-                        snprintf(buf, sizeof(buf), "%02x", b);
-                        outHex += buf;
-                    }
+                    for (BYTE b : digest) { snprintf(buf, sizeof(buf), "%02x", b); outHex += buf; }
                     ok = true;
                 }
             }
@@ -183,29 +169,20 @@ UpdateCheckResult PerformUpdateCheckSync() {
     }
 
     std::string tag = ExtractJsonStringField(body, "tag_name");
-    if (tag.empty()) {
-        res.errorMessage = L"Invalid release response from GitHub.";
-        return res;
-    }
+    if (tag.empty()) { res.errorMessage = L"Invalid release response from GitHub."; return res; }
 
     res.latestTag = Utf8ToWide(tag);
     res.latestVersion = res.latestTag;
-    if (!res.latestVersion.empty() && (res.latestVersion[0] == L'v' || res.latestVersion[0] == L'V')) {
-        res.latestVersion.erase(res.latestVersion.begin());
-    }
+    if (!res.latestVersion.empty() && (res.latestVersion[0] == L'v' || res.latestVersion[0] == L'V')) res.latestVersion.erase(res.latestVersion.begin());
 
-    // Scan browser_download_url entries for ShellBai.exe and ShellBai.exe.sha256
     size_t cursor = 0;
     while (true) {
         size_t nextPos = 0;
         std::string url = ExtractJsonStringField(body, "browser_download_url", cursor, &nextPos);
         if (url.empty() || nextPos <= cursor) break;
         cursor = nextPos;
-        if (url.size() >= 12 && url.compare(url.size() - 12, 12, "ShellBai.exe") == 0) {
-            res.exeDownloadUrl = Utf8ToWide(url);
-        } else if (url.size() >= 19 && url.compare(url.size() - 19, 19, "ShellBai.exe.sha256") == 0) {
-            res.shaDownloadUrl = Utf8ToWide(url);
-        }
+        if (url.size() >= 12 && url.compare(url.size() - 12, 12, "ShellBai.exe") == 0) res.exeDownloadUrl = Utf8ToWide(url);
+        else if (url.size() >= 19 && url.compare(url.size() - 19, 19, "ShellBai.exe.sha256") == 0) res.shaDownloadUrl = Utf8ToWide(url);
     }
 
     res.success = true;
@@ -219,9 +196,7 @@ void StartAsyncUpdateCheck(HWND notifyHwnd) {
     std::thread([notifyHwnd]() {
         auto* result = new UpdateCheckResult(PerformUpdateCheckSync());
         if (IsWindow(notifyHwnd)) {
-            if (!PostMessageW(notifyHwnd, WM_SHELLBAI_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(result))) {
-                delete result;
-            }
+            if (!PostMessageW(notifyHwnd, WM_SHELLBAI_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(result))) delete result;
         } else {
             delete result;
         }
@@ -229,10 +204,7 @@ void StartAsyncUpdateCheck(HWND notifyHwnd) {
 }
 
 bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunchShellMode, std::wstring& outError) {
-    if (info.exeDownloadUrl.empty()) {
-        outError = L"Release does not contain a direct ShellBai.exe download URL.";
-        return false;
-    }
+    if (info.exeDownloadUrl.empty()) { outError = L"Release does not contain a direct ShellBai.exe download URL."; return false; }
 
     std::string exeBytes;
     DWORD status = 0;
@@ -241,10 +213,8 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
         return false;
     }
 
-    // Verify SHA-256 if the release provides ShellBai.exe.sha256
     if (!info.shaDownloadUrl.empty()) {
-        std::string shaText;
-        DWORD shaStatus = 0;
+        std::string shaText; DWORD shaStatus = 0;
         if (HttpGetToBuffer(info.shaDownloadUrl, shaText, shaStatus) && shaText.size() >= 64) {
             std::string expected;
             for (char c : shaText) {
@@ -254,11 +224,9 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
                 }
             }
             std::string actual;
-            if (expected.size() == 64 && ComputeSha256Hex(exeBytes, actual)) {
-                if (actual != expected) {
-                    outError = L"SHA-256 checksum mismatch. Update aborted for safety.";
-                    return false;
-                }
+            if (expected.size() == 64 && ComputeSha256Hex(exeBytes, actual) && actual != expected) {
+                outError = L"SHA-256 checksum mismatch. Update aborted for safety.";
+                return false;
             }
         }
     }
@@ -269,15 +237,9 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
 
     {
         std::ofstream out(stagedExe, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            outError = L"Cannot write update file next to ShellBai.exe (check folder permissions).";
-            return false;
-        }
+        if (!out.is_open()) { outError = L"Cannot write update file next to ShellBai.exe."; return false; }
         out.write(exeBytes.data(), static_cast<std::streamsize>(exeBytes.size()));
-        if (!out.good()) {
-            outError = L"Disk write error while saving update.";
-            return false;
-        }
+        if (!out.good()) { outError = L"Disk write error while saving update."; return false; }
     }
 
     wchar_t tempDir[MAX_PATH]{};
@@ -287,10 +249,7 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
 
     {
         std::ofstream bat(scriptPath, std::ios::out | std::ios::trunc);
-        if (!bat.is_open()) {
-            outError = L"Cannot create temporary updater script.";
-            return false;
-        }
+        if (!bat.is_open()) { outError = L"Cannot create temporary updater script."; return false; }
         std::string exeUtf8 = currentExe.string();
         std::string stagedUtf8 = stagedExe.string();
         bat << "@echo off\n"
@@ -306,10 +265,7 @@ bool DownloadAndInstallUpdate(HWND, const UpdateCheckResult& info, bool relaunch
     }
 
     std::wstring cmd = L"cmd.exe /c \"" + scriptPath.wstring() + L"\"";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         outError = L"Failed to launch updater swap script.";

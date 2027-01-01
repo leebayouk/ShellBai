@@ -1,5 +1,6 @@
 #include "app_common.hpp"
 
+#include <windowsx.h>
 #include <commctrl.h>
 #include <uxtheme.h>
 
@@ -11,20 +12,38 @@
 
 namespace {
 
+constexpr int REG_TOOLBAR_H = 30;
+constexpr int REG_ADDR_Y = REG_TOOLBAR_H + 6;
+constexpr int REG_ADDR_H = 26;
+constexpr int REG_BODY_Y = REG_ADDR_Y + REG_ADDR_H + 6;
+constexpr int REG_STATUS_H = 24;
+
+constexpr COLORREF COL_BG = RGB(18, 21, 28);
+constexpr COLORREF COL_SURFACE = RGB(25, 30, 40);
+constexpr COLORREF COL_HOVER = RGB(38, 46, 62);
+constexpr COLORREF COL_BORDER = RGB(45, 54, 70);
+constexpr COLORREF COL_TEXT = RGB(236, 242, 248);
+constexpr COLORREF COL_MUTED = RGB(150, 162, 180);
+
 enum RegControlId : int {
     ID_REG_ADDRESS = 1001,
     ID_REG_TREE,
     ID_REG_LIST,
-    ID_REG_STATUS,
 
     IDM_REG_NEW_KEY = 2001,
+    IDM_REG_DEL_KEY,
     IDM_REG_NEW_SZ,
     IDM_REG_NEW_DWORD,
     IDM_REG_EDIT_VAL,
     IDM_REG_DEL_VAL,
     IDM_REG_EXPORT,
-    IDM_REG_REFRESH,
-    IDM_REG_EXIT
+    IDM_REG_REFRESH
+};
+
+struct RegBtn {
+    int cmdId;
+    const wchar_t* label;
+    RECT rc{};
 };
 
 struct RegNodeInfo {
@@ -44,12 +63,17 @@ struct RegState {
     HWND hwndAddr = nullptr;
     HWND hwndTree = nullptr;
     HWND hwndList = nullptr;
-    HWND hwndStatus = nullptr;
     HFONT hFont = nullptr;
+    HFONT hSmallFont = nullptr;
+    HBRUSH hBgBrush = nullptr;
+    HBRUSH hEditBrush = nullptr;
 
     HKEY currentRoot = nullptr;
     std::wstring currentSubPath;
+    std::wstring statusText = L"Ready";
     std::vector<RegValueEntry> values;
+    std::vector<RegBtn> buttons;
+    int hoverBtn = -1;
 };
 
 RegState g_reg;
@@ -97,14 +121,21 @@ std::wstring FormatRegData(DWORD type, const std::vector<BYTE>& data) {
     return hex;
 }
 
+void SetRegStatus(const std::wstring& s) {
+    g_reg.statusText = s;
+    if (g_reg.hwnd) InvalidateRect(g_reg.hwnd, nullptr, FALSE);
+}
+
 bool PromptRegInput(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& value) {
     struct DlgData { std::wstring text; bool ok = false; HWND edit = nullptr; } d{value, false, nullptr};
-    const wchar_t* cls = L"RegBaiPromptDlg";
+    const wchar_t* cls = L"RegBaiDarkPromptDlg";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
         auto* p = reinterpret_cast<DlgData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (msg == WM_CREATE) { SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams)); return 0; }
+        if (msg == WM_CREATE) { ApplyDarkModeToWindow(hwnd); SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams)); return 0; }
+        if (msg == WM_CTLCOLOREDIT) { HDC hdc = reinterpret_cast<HDC>(wp); SetTextColor(hdc, COL_TEXT); SetBkColor(hdc, COL_SURFACE); return reinterpret_cast<LRESULT>(g_reg.hEditBrush); }
+        if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) { HDC hdc = reinterpret_cast<HDC>(wp); SetTextColor(hdc, COL_TEXT); SetBkColor(hdc, COL_BG); return reinterpret_cast<LRESULT>(g_reg.hBgBrush); }
         if (msg == WM_COMMAND) {
             if (LOWORD(wp) == IDOK && p) {
                 int len = GetWindowTextLengthW(p->edit);
@@ -119,7 +150,7 @@ bool PromptRegInput(HWND parent, const wchar_t* title, const wchar_t* label, std
     };
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = g_reg.hBgBrush;
     wc.lpszClassName = cls;
     RegisterClassExW(&wc);
 
@@ -129,10 +160,13 @@ bool PromptRegInput(HWND parent, const wchar_t* title, const wchar_t* label, std
     if (!dlg) return false;
 
     HWND lbl = CreateWindowExW(0, L"STATIC", label, WS_CHILD | WS_VISIBLE, 14, 14, 360, 20, dlg, nullptr, wc.hInstance, nullptr);
-    d.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", value.c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 14, 38, 356, 24, dlg, nullptr, wc.hInstance, nullptr);
+    d.edit = CreateWindowExW(0, L"EDIT", value.c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 14, 38, 356, 24, dlg, nullptr, wc.hInstance, nullptr);
     HWND okBtn = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 204, 74, 80, 26, dlg, ToMenuId(IDOK), wc.hInstance, nullptr);
     HWND cBtn = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE, 290, 74, 80, 26, dlg, ToMenuId(IDCANCEL), wc.hInstance, nullptr);
-    for (HWND c : {lbl, d.edit, okBtn, cBtn}) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_reg.hFont), TRUE);
+    for (HWND c : {lbl, d.edit, okBtn, cBtn}) {
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_reg.hFont), TRUE);
+        SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
+    }
 
     EnableWindow(parent, FALSE); SetFocus(d.edit); SendMessageW(d.edit, EM_SETSEL, 0, -1);
     MSG m{};
@@ -178,8 +212,7 @@ void LoadValuesForKey(HKEY root, const std::wstring& subPath) {
 
     ListView_SetItemCountEx(g_reg.hwndList, static_cast<int>(g_reg.values.size()), LVSICF_NOSCROLL);
     InvalidateRect(g_reg.hwndList, nullptr, FALSE);
-    std::wstring status = fullPath + L" (" + std::to_wstring(g_reg.values.size()) + L" values)";
-    SendMessageW(g_reg.hwndStatus, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(status.c_str()));
+    SetRegStatus(fullPath + L" (" + std::to_wstring(g_reg.values.size()) + L" values)");
     TrimProcessWorkingSet();
 }
 
@@ -197,26 +230,30 @@ HTREEITEM InsertRegTreeNode(HTREEITEM parent, const std::wstring& label, HKEY ro
 }
 
 void ExpandRegSubkeys(HTREEITEM hItem, const RegNodeInfo& info) {
+    SendMessageW(g_reg.hwndTree, WM_SETREDRAW, FALSE, 0);
     HTREEITEM child = TreeView_GetChild(g_reg.hwndTree, hItem);
     while (child) { HTREEITEM next = TreeView_GetNextSibling(g_reg.hwndTree, child); TreeView_DeleteItem(g_reg.hwndTree, child); child = next; }
 
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(info.root, info.subPath.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) return;
-    DWORD subCount = 0, maxSubLen = 0;
-    if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &subCount, &maxSubLen, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
-        std::vector<wchar_t> buf(static_cast<size_t>(maxSubLen) + 2);
-        std::vector<std::wstring> names; names.reserve(subCount);
-        for (DWORD i = 0; i < subCount; ++i) {
-            DWORD len = maxSubLen + 1;
-            if (RegEnumKeyExW(hKey, i, buf.data(), &len, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) names.emplace_back(buf.data(), len);
+    if (RegOpenKeyExW(info.root, info.subPath.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD subCount = 0, maxSubLen = 0;
+        if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &subCount, &maxSubLen, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            std::vector<wchar_t> buf(static_cast<size_t>(maxSubLen) + 2);
+            std::vector<std::wstring> names; names.reserve(subCount);
+            for (DWORD i = 0; i < subCount; ++i) {
+                DWORD len = maxSubLen + 1;
+                if (RegEnumKeyExW(hKey, i, buf.data(), &len, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) names.emplace_back(buf.data(), len);
+            }
+            std::sort(names.begin(), names.end());
+            for (const auto& name : names) {
+                std::wstring nextPath = info.subPath.empty() ? name : (info.subPath + L"\\" + name);
+                InsertRegTreeNode(hItem, name, info.root, nextPath);
+            }
         }
-        std::sort(names.begin(), names.end());
-        for (const auto& name : names) {
-            std::wstring nextPath = info.subPath.empty() ? name : (info.subPath + L"\\" + name);
-            InsertRegTreeNode(hItem, name, info.root, nextPath);
-        }
+        RegCloseKey(hKey);
     }
-    RegCloseKey(hKey);
+    SendMessageW(g_reg.hwndTree, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_reg.hwndTree, nullptr, FALSE);
 }
 
 void EditSelectedValue() {
@@ -232,9 +269,16 @@ void EditSelectedValue() {
         if (RegOpenKeyExW(g_reg.currentRoot, g_reg.currentSubPath.c_str(), 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
             RegSetValueExW(hKey, valName.c_str(), 0, v.type, reinterpret_cast<const BYTE*>(data.c_str()), static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
             RegCloseKey(hKey); LoadValuesForKey(g_reg.currentRoot, g_reg.currentSubPath);
-        } else {
-            MessageBoxW(g_reg.hwnd, L"Access denied. Run ShellBai as Administrator to edit protected HKLM keys.", L"RegBai", MB_ICONWARNING | MB_OK);
-        }
+        } else MessageBoxW(g_reg.hwnd, L"Access denied. Run ShellBai as Administrator to edit protected HKLM keys.", L"RegBai", MB_ICONWARNING | MB_OK);
+    } else if (v.type == REG_QWORD) {
+        std::wstring data = L"0";
+        if (!PromptRegInput(g_reg.hwnd, L"Edit QWORD (Decimal or 0xHex)", v.name.c_str(), data)) return;
+        uint64_t num = wcstoull(data.c_str(), nullptr, 0);
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(g_reg.currentRoot, g_reg.currentSubPath.c_str(), 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+            RegSetValueExW(hKey, valName.c_str(), 0, REG_QWORD, reinterpret_cast<const BYTE*>(&num), sizeof(num));
+            RegCloseKey(hKey); LoadValuesForKey(g_reg.currentRoot, g_reg.currentSubPath);
+        } else MessageBoxW(g_reg.hwnd, L"Access denied. Run ShellBai as Administrator to edit protected HKLM keys.", L"RegBai", MB_ICONWARNING | MB_OK);
     } else if (v.type == REG_DWORD) {
         std::wstring data = L"0";
         if (!PromptRegInput(g_reg.hwnd, L"Edit DWORD (Decimal or 0xHex)", v.name.c_str(), data)) return;
@@ -243,50 +287,108 @@ void EditSelectedValue() {
         if (RegOpenKeyExW(g_reg.currentRoot, g_reg.currentSubPath.c_str(), 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
             RegSetValueExW(hKey, valName.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&num), sizeof(num));
             RegCloseKey(hKey); LoadValuesForKey(g_reg.currentRoot, g_reg.currentSubPath);
-        } else {
-            MessageBoxW(g_reg.hwnd, L"Access denied. Run ShellBai as Administrator to edit protected HKLM keys.", L"RegBai", MB_ICONWARNING | MB_OK);
-        }
+        } else MessageBoxW(g_reg.hwnd, L"Access denied. Run ShellBai as Administrator to edit protected HKLM keys.", L"RegBai", MB_ICONWARNING | MB_OK);
     }
 }
 
-HMENU BuildRegMenu() {
-    HMENU bar = CreateMenu();
-    HMENU fileM = CreatePopupMenu();
-    AppendMenuW(fileM, MF_STRING, IDM_REG_EXPORT, L"&Export Current Key (.reg)");
-    AppendMenuW(fileM, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(fileM, MF_STRING, IDM_REG_EXIT, L"E&xit");
+void LayoutRegButtons() {
+    g_reg.buttons.clear();
+    int x = 6;
+    auto add = [&](int id, const wchar_t* lbl, int bw) {
+        g_reg.buttons.push_back(RegBtn{id, lbl, {x, 4, x + bw, REG_TOOLBAR_H}});
+        x += bw + 4;
+    };
+    add(IDM_REG_NEW_KEY, L"+ Key", 64);
+    add(IDM_REG_DEL_KEY, L"Del Key", 68);
+    add(IDM_REG_NEW_SZ, L"+ String", 72);
+    add(IDM_REG_NEW_DWORD, L"+ DWORD", 76);
+    add(IDM_REG_EDIT_VAL, L"Edit Val", 68);
+    add(IDM_REG_DEL_VAL, L"Del Val", 68);
+    add(IDM_REG_EXPORT, L"Export .reg", 84);
+    add(IDM_REG_REFRESH, L"Refresh (F5)", 92);
+}
 
-    HMENU editM = CreatePopupMenu();
-    AppendMenuW(editM, MF_STRING, IDM_REG_NEW_KEY, L"New &Key");
-    AppendMenuW(editM, MF_STRING, IDM_REG_NEW_SZ, L"New &String Value (REG_SZ)");
-    AppendMenuW(editM, MF_STRING, IDM_REG_NEW_DWORD, L"New &DWORD Value");
-    AppendMenuW(editM, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(editM, MF_STRING, IDM_REG_EDIT_VAL, L"&Modify Selected Value");
-    AppendMenuW(editM, MF_STRING, IDM_REG_DEL_VAL, L"&Delete Selected Value");
-    AppendMenuW(editM, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(editM, MF_STRING, IDM_REG_REFRESH, L"&Refresh\tF5");
+void PaintRegChrome(HWND hwnd, HDC hdc) {
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
 
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(fileM), L"&File");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(editM), L"&Edit");
-    return bar;
+    HBRUSH bg = CreateSolidBrush(COL_BG);
+    FillRect(hdc, &rc, bg);
+    DeleteObject(bg);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SelectObject(hdc, g_reg.hSmallFont);
+
+    for (size_t i = 0; i < g_reg.buttons.size(); ++i) {
+        const auto& b = g_reg.buttons[i];
+        bool hov = (static_cast<int>(i) == g_reg.hoverBtn);
+        HBRUSH br = CreateSolidBrush(hov ? COL_HOVER : COL_SURFACE);
+        HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+        HGDIOBJ ob = SelectObject(hdc, br), op = SelectObject(hdc, pen);
+        RoundRect(hdc, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+        SelectObject(hdc, ob); SelectObject(hdc, op);
+        DeleteObject(br); DeleteObject(pen);
+        SetTextColor(hdc, COL_TEXT);
+        RECT tr = b.rc;
+        DrawTextW(hdc, b.label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Dark status bar strip
+    RECT stRc{0, h - REG_STATUS_H, w, h};
+    HBRUSH stBr = CreateSolidBrush(COL_SURFACE);
+    FillRect(hdc, &stRc, stBr);
+    DeleteObject(stBr);
+    HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+    HGDIOBJ op = SelectObject(hdc, pen);
+    MoveToEx(hdc, 0, h - REG_STATUS_H, nullptr); LineTo(hdc, w, h - REG_STATUS_H);
+    SelectObject(hdc, op); DeleteObject(pen);
+
+    SetTextColor(hdc, COL_MUTED);
+    RECT stTxt{10, h - REG_STATUS_H, w - 10, h};
+    DrawTextW(hdc, g_reg.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_reg.hwnd = hwnd;
+            ApplyDarkModeToWindow(hwnd);
+            g_reg.hBgBrush = CreateSolidBrush(COL_BG);
+            g_reg.hEditBrush = CreateSolidBrush(COL_SURFACE);
             HINSTANCE hInst = GetModuleHandleW(nullptr);
+
             NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
-            g_reg.hFont = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)
-                ? CreateFontIndirectW(&ncm.lfMessageFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+                g_reg.hFont = CreateFontIndirectW(&ncm.lfMessageFont);
+                LOGFONTW lfs = ncm.lfMessageFont; lfs.lfHeight = -12;
+                g_reg.hSmallFont = CreateFontIndirectW(&lfs);
+            } else {
+                g_reg.hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+                g_reg.hSmallFont = g_reg.hFont;
+            }
 
-            g_reg.hwndAddr = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"Computer", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_ADDRESS), hInst, nullptr);
-            g_reg.hwndTree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_TREE), hInst, nullptr);
-            SetWindowTheme(g_reg.hwndTree, L"Explorer", nullptr);
+            LayoutRegButtons();
 
-            g_reg.hwndList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_LIST), hInst, nullptr);
-            SetWindowTheme(g_reg.hwndList, L"Explorer", nullptr);
+            g_reg.hwndAddr = CreateWindowExW(0, L"EDIT", L"Computer", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_READONLY, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_ADDRESS), hInst, nullptr);
+            g_reg.hwndTree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_TREE), hInst, nullptr);
+            SetWindowTheme(g_reg.hwndTree, L"DarkMode_Explorer", nullptr);
+            ApplyDarkModeToWindow(g_reg.hwndTree);
+            TreeView_SetBkColor(g_reg.hwndTree, COL_SURFACE);
+            TreeView_SetTextColor(g_reg.hwndTree, COL_TEXT);
+
+            g_reg.hwndList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_LIST), hInst, nullptr);
+            SetWindowTheme(g_reg.hwndList, L"DarkMode_ItemsView", nullptr);
+            ApplyDarkModeToWindow(g_reg.hwndList);
+            ListView_SetBkColor(g_reg.hwndList, COL_BG);
+            ListView_SetTextColor(g_reg.hwndList, COL_TEXT);
+            ListView_SetTextBkColor(g_reg.hwndList, COL_BG);
             ListView_SetExtendedListViewStyle(g_reg.hwndList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+
+            if (HWND hHeader = ListView_GetHeader(g_reg.hwndList)) {
+                SetWindowTheme(hHeader, L"DarkMode_ItemsView", nullptr);
+                ApplyDarkModeToWindow(hHeader);
+            }
 
             const struct { const wchar_t* name; int w; } cols[] = {{L"Name", 220}, {L"Type", 130}, {L"Data", 380}};
             for (int i = 0; i < 3; ++i) {
@@ -294,8 +396,7 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ListView_InsertColumn(g_reg.hwndList, i, &c);
             }
 
-            g_reg.hwndStatus = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, hwnd, ToMenuId(ID_REG_STATUS), hInst, nullptr);
-            for (HWND c : {g_reg.hwndAddr, g_reg.hwndTree, g_reg.hwndList, g_reg.hwndStatus}) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_reg.hFont), TRUE);
+            for (HWND c : {g_reg.hwndAddr, g_reg.hwndTree, g_reg.hwndList}) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_reg.hFont), TRUE);
 
             InsertRegTreeNode(TVI_ROOT, L"HKEY_CLASSES_ROOT", HKEY_CLASSES_ROOT, L"");
             InsertRegTreeNode(TVI_ROOT, L"HKEY_CURRENT_USER", HKEY_CURRENT_USER, L"");
@@ -305,15 +406,51 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps);
+            PaintRegChrome(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, COL_TEXT); SetBkColor(hdc, COL_SURFACE);
+            return reinterpret_cast<LRESULT>(g_reg.hEditBrush);
+        }
+
         case WM_SIZE: {
             int w = LOWORD(lp), h = HIWORD(lp);
             if (w <= 0 || h <= 0) return 0;
-            int addrH = 26, statusH = 24, splitX = std::clamp(280, 140, std::max(140, w - 200));
-            int bodyH = std::max(50, h - addrH - statusH - 8);
-            MoveWindow(g_reg.hwndAddr, 4, 4, std::max(50, w - 8), addrH, TRUE);
-            MoveWindow(g_reg.hwndTree, 0, addrH + 8, splitX, bodyH, TRUE);
-            MoveWindow(g_reg.hwndList, splitX + 4, addrH + 8, std::max(50, w - splitX - 4), bodyH, TRUE);
-            MoveWindow(g_reg.hwndStatus, 0, h - statusH, w, statusH, TRUE);
+            int splitX = std::clamp(280, 150, std::max(150, w - 220));
+            int bodyH = std::max(50, h - REG_BODY_Y - REG_STATUS_H);
+            MoveWindow(g_reg.hwndAddr, 6, REG_ADDR_Y, std::max(50, w - 12), REG_ADDR_H, TRUE);
+            MoveWindow(g_reg.hwndTree, 4, REG_BODY_Y, splitX - 4, bodyH, TRUE);
+            MoveWindow(g_reg.hwndList, splitX + 4, REG_BODY_Y, std::max(50, w - splitX - 8), bodyH, TRUE);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int found = -1;
+            for (size_t i = 0; i < g_reg.buttons.size(); ++i) if (PtInRect(&g_reg.buttons[i].rc, pt)) { found = static_cast<int>(i); break; }
+            if (found != g_reg.hoverBtn) { g_reg.hoverBtn = found; InvalidateRect(hwnd, nullptr, FALSE); }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tme);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            if (g_reg.hoverBtn != -1) { g_reg.hoverBtn = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+
+        case WM_LBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            for (const auto& b : g_reg.buttons) {
+                if (PtInRect(&b.rc, pt)) { SendMessageW(hwnd, WM_COMMAND, static_cast<WPARAM>(b.cmdId), 0); return 0; }
+            }
             return 0;
         }
 
@@ -325,7 +462,21 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (!PromptRegInput(hwnd, L"New Subkey", L"Subkey name:", name) || name.empty()) return 0;
                     std::wstring target = g_reg.currentSubPath.empty() ? name : (g_reg.currentSubPath + L"\\" + name);
                     HKEY hCreated = nullptr;
-                    if (RegCreateKeyExW(g_reg.currentRoot, target.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hCreated, nullptr) == ERROR_SUCCESS) RegCloseKey(hCreated);
+                    if (RegCreateKeyExW(g_reg.currentRoot, target.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hCreated, nullptr) == ERROR_SUCCESS) {
+                        RegCloseKey(hCreated);
+                        HTREEITEM sel = TreeView_GetSelection(g_reg.hwndTree);
+                        if (sel) { ExpandRegSubkeys(sel, RegNodeInfo{g_reg.currentRoot, g_reg.currentSubPath}); TreeView_Expand(g_reg.hwndTree, sel, TVE_EXPAND); }
+                    } else MessageBoxW(hwnd, L"Access denied creating subkey.", L"RegBai", MB_ICONWARNING | MB_OK);
+                    return 0;
+                }
+                case IDM_REG_DEL_KEY: {
+                    if (!g_reg.currentRoot || g_reg.currentSubPath.empty()) return 0;
+                    std::wstring prompt = L"Delete key and all its subkeys?\n" + RootToName(g_reg.currentRoot) + L"\\" + g_reg.currentSubPath;
+                    if (MessageBoxW(hwnd, prompt.c_str(), L"Delete Registry Key", MB_ICONWARNING | MB_YESNO) != IDYES) return 0;
+                    if (RegDeleteTreeW(g_reg.currentRoot, g_reg.currentSubPath.c_str()) == ERROR_SUCCESS) {
+                        HTREEITEM sel = TreeView_GetSelection(g_reg.hwndTree);
+                        if (sel) TreeView_DeleteItem(g_reg.hwndTree, sel);
+                    } else MessageBoxW(hwnd, L"Access denied deleting key.", L"RegBai", MB_ICONWARNING | MB_OK);
                     return 0;
                 }
                 case IDM_REG_NEW_SZ: {
@@ -376,13 +527,11 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         WaitForSingleObject(pi.hProcess, 15000);
                         DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
                         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-                        std::wstring statusMsg = (code == 0) ? (L"Exported to: " + outFile) : L"Export failed.";
-                        SendMessageW(g_reg.hwndStatus, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(statusMsg.c_str()));
+                        SetRegStatus((code == 0) ? (L"Exported to: " + outFile) : L"Export failed.");
                     }
                     return 0;
                 }
                 case IDM_REG_REFRESH: if (g_reg.currentRoot) LoadValuesForKey(g_reg.currentRoot, g_reg.currentSubPath); return 0;
-                case IDM_REG_EXIT: DestroyWindow(hwnd); return 0;
             }
             break;
         }
@@ -432,6 +581,9 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             if (g_reg.hFont) { DeleteObject(g_reg.hFont); g_reg.hFont = nullptr; }
+            if (g_reg.hSmallFont && g_reg.hSmallFont != g_reg.hFont) { DeleteObject(g_reg.hSmallFont); g_reg.hSmallFont = nullptr; }
+            if (g_reg.hBgBrush) { DeleteObject(g_reg.hBgBrush); g_reg.hBgBrush = nullptr; }
+            if (g_reg.hEditBrush) { DeleteObject(g_reg.hEditBrush); g_reg.hEditBrush = nullptr; }
             g_reg.values.clear(); g_reg.values.shrink_to_fit();
             g_reg.hwnd = nullptr;
             TrimProcessWorkingSet();
@@ -448,24 +600,20 @@ bool IsRegWindowOpen() {
 }
 
 void OpenRegWindow() {
-    if (IsRegWindowOpen()) {
-        ShowWindow(g_reg.hwnd, SW_RESTORE);
-        SetForegroundWindow(g_reg.hwnd);
-        return;
-    }
+    if (IsRegWindowOpen()) { ShowWindow(g_reg.hwnd, SW_RESTORE); SetForegroundWindow(g_reg.hwnd); return; }
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = RegWndProc; wc.hInstance = hInst;
-        wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1); wc.lpszClassName = L"RegBaiMainWindow";
+        wc.hIcon = LoadAppIcon(false); wc.hIconSm = LoadAppIcon(true);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"RegBaiMainWindow";
         RegisterClassExW(&wc);
         registered = true;
     }
 
-    HWND hwnd = CreateWindowExW(0, L"RegBaiMainWindow", L"RegBai - Registry Editor", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1020, 640, nullptr, BuildRegMenu(), hInst, nullptr);
+    HWND hwnd = CreateWindowExW(0, L"RegBaiMainWindow", L"RegBai - Registry Editor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1020, 640, nullptr, nullptr, hInst, nullptr);
     if (hwnd) { ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); }
 }
 

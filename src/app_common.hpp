@@ -1,12 +1,15 @@
 #pragma once
 #include <windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <uxtheme.h>
 #include <filesystem>
 #include <string>
+#include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.2"
+#define SHELLBAI_VERSION_W L"1.0.3"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -30,6 +33,44 @@ enum ShellBaiIpcCmd : WPARAM {
 
 inline HMENU ToMenuId(int id) {
     return reinterpret_cast<HMENU>(static_cast<INT_PTR>(id));
+}
+
+inline HICON LoadAppIcon(bool smallIcon = false) {
+    int sz = smallIcon ? GetSystemMetrics(SM_CXSMICON) : GetSystemMetrics(SM_CXICON);
+    HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR));
+    return h ? h : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+inline void AllowIpcMessages(HWND hwnd) {
+    CHANGEFILTERSTRUCT cfs{sizeof(cfs), 0};
+    ChangeWindowMessageFilterEx(hwnd, WM_SHELLBAI_IPC, MSGFLT_ALLOW, &cfs);
+}
+
+inline void InitWin32DarkMode() {
+    HMODULE hUx = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hUx) return;
+    using fnSetPreferredAppMode = int(WINAPI*)(int);
+    using fnFlushMenuThemes = void(WINAPI*)();
+    if (auto setMode = reinterpret_cast<fnSetPreferredAppMode>(GetProcAddress(hUx, MAKEINTRESOURCEA(135)))) {
+        setMode(2); // ForceDark for context menus and dark Win32 controls
+    }
+    if (auto flushMenus = reinterpret_cast<fnFlushMenuThemes>(GetProcAddress(hUx, MAKEINTRESOURCEA(136)))) {
+        flushMenus();
+    }
+}
+
+inline void ApplyDarkModeToWindow(HWND hwnd) {
+    if (!hwnd) return;
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark)); // Fallback for Win10 1903-1909
+    HMODULE hUx = GetModuleHandleW(L"uxtheme.dll");
+    if (hUx) {
+        using fnAllowDark = bool(WINAPI*)(HWND, bool);
+        if (auto allowDark = reinterpret_cast<fnAllowDark>(GetProcAddress(hUx, MAKEINTRESOURCEA(133)))) {
+            allowDark(hwnd, true);
+        }
+    }
 }
 
 inline std::wstring GetExePath() {
@@ -60,10 +101,10 @@ inline void TrimProcessWorkingSet() {
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
-// Single-process module lifecycle coordination
-void OpenHubWindow();
+void OpenHubWindow(bool autoApplyPending = false);
 void OpenShellTaskbar();
 void OpenExplorerWindow();
+void OpenExplorerAtPath(const std::wstring& path);
 void OpenRegWindow();
 void RequestQuitIfNoWindows();
 
@@ -76,5 +117,4 @@ bool HandleExplorerAccelerator(const MSG& msg);
 bool HandleShellAccelerator(const MSG& msg);
 bool HandleRegAccelerator(const MSG& msg);
 
-// Panic restore entry point
 void RunPanicRestore(bool silent);
