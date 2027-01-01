@@ -27,11 +27,13 @@ namespace {
 constexpr int TASKBAR_HEIGHT = 42;
 constexpr BYTE TASKBAR_ALPHA = 232;
 constexpr UINT TIMER_REFRESH_ID = 1;
+constexpr UINT TIMER_CLIP_DEFER_ID = 2;
 constexpr UINT HOTKEY_SEARCH_ID = 101;
 constexpr UINT HOTKEY_START_ID = 103;
 constexpr UINT HOTKEY_CLIP_ID = 104;
 constexpr UINT WM_SHELLBAI_WINE = WM_APP + 99;
 constexpr UINT WM_SHELLBAI_TOGGLE_START = WM_APP + 100;
+constexpr UINT WM_SHELLBAI_TASKMGR = WM_APP + 101;
 
 enum ShellControlId : int {
     ID_START_SEARCH = 3001,
@@ -106,6 +108,8 @@ struct TrayAppIcon {
     UINT uID = 0;
     UINT callbackMsg = 0;
     UINT uVersion = 0;
+    GUID guidItem{};
+    bool hasGuid = false;
     HICON hIcon = nullptr;
     std::wstring tip;
     RECT rc{};
@@ -179,6 +183,7 @@ struct ShellState {
     HWND hwndTrayHost = nullptr; // Shell_TrayWnd host when explorer.exe is not running
     HWND hwndBar = nullptr;
     HWND hwndTooltip = nullptr;
+    HWND hwndStartTooltip = nullptr;
     HWND hwndStartPopup = nullptr;
     HWND hwndSearchPopup = nullptr;
     HWND hwndClipPopup = nullptr;
@@ -307,6 +312,15 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
         bool isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+            if (kb->vkCode == VK_ESCAPE) {
+                bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                if (ctrlDown && shiftDown && !altDown && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_TASKMGR, 0, 0);
+                    return 1;
+                }
+            }
             if (isWinKey) {
                 if (!g_shell.winKeyDown) { g_shell.winKeyDown = true; g_shell.winComboUsed = false; }
             } else if (g_shell.winKeyDown) {
@@ -650,15 +664,40 @@ void RebuildTaskbarSlots(bool forceRebuild = true);
 LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_COPYDATA) {
         const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
-        if (cds && cds->dwData == 1 && cds->lpData && cds->cbData >= offsetof(ShellTrayData, nid) + 24) {
+        if (!cds || !cds->lpData) return FALSE;
+
+        // dwData == 3: Shell_NotifyIconGetRect query from modern apps (Electron/Discord/Chromium/Qt)
+        if (cds->dwData == 3 && cds->cbData >= 16) {
+            struct GetRectPacket { DWORD cbSize; DWORD hWnd; UINT uID; GUID guidItem; };
+            const auto* pkt = reinterpret_cast<const GetRectPacket*>(cds->lpData);
+            HWND qOwner = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(pkt->hWnd));
+            POINT pt{}; GetCursorPos(&pt);
+            for (const auto& t : g_shell.trayIcons) {
+                if (t.ownerHwnd == qOwner && t.uID == pkt->uID) {
+                    if (g_shell.hwndBar) {
+                        RECT barRc{}; GetWindowRect(g_shell.hwndBar, &barRc);
+                        pt.x = barRc.left + (t.rc.left + t.rc.right) / 2;
+                        pt.y = barRc.top + (t.rc.top + t.rc.bottom) / 2;
+                    }
+                    break;
+                }
+            }
+            return MAKELRESULT(static_cast<WORD>(pt.x), static_cast<WORD>(pt.y));
+        }
+
+        if (cds->dwData == 1 && cds->cbData >= offsetof(ShellTrayData, nid) + 24) {
             const auto* data = reinterpret_cast<const ShellTrayData*>(cds->lpData);
             if (data->dwSignature == 0x34753423) {
                 HWND owner = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(data->nid.hWnd));
                 UINT uid = data->nid.uID;
                 UINT flags = data->nid.uFlags;
+                bool hasGuid = ((flags & NIF_GUID) != 0) && (cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, guidItem) + sizeof(GUID));
 
                 auto it = std::find_if(g_shell.trayIcons.begin(), g_shell.trayIcons.end(),
-                    [&](const TrayAppIcon& t) { return t.ownerHwnd == owner && t.uID == uid; });
+                    [&](const TrayAppIcon& t) {
+                        if (hasGuid && t.hasGuid && memcmp(&t.guidItem, &data->nid.guidItem, sizeof(GUID)) == 0) return true;
+                        return t.ownerHwnd == owner && t.uID == uid;
+                    });
 
                 if (data->dwMessage == NIM_DELETE) {
                     if (it != g_shell.trayIcons.end()) {
@@ -670,10 +709,13 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
 
                 if (data->dwMessage == NIM_SETVERSION) {
+                    UINT ver = (cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, uVersion) + sizeof(UINT)) ? data->nid.uVersion : 0;
                     if (it != g_shell.trayIcons.end()) {
-                        it->uVersion = data->nid.uVersion;
+                        it->uVersion = ver;
                     } else {
-                        g_shell.trayIcons.push_back(TrayAppIcon{owner, uid, 0, data->nid.uVersion, nullptr, L"", {}});
+                        TrayAppIcon ti{owner, uid, 0, ver, {}, hasGuid, nullptr, L"", {}};
+                        if (hasGuid) ti.guidItem = data->nid.guidItem;
+                        g_shell.trayIcons.push_back(std::move(ti));
                     }
                     return TRUE;
                 }
@@ -681,10 +723,14 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (data->dwMessage == NIM_ADD || data->dwMessage == NIM_MODIFY) {
                     TrayAppIcon* target = nullptr;
                     if (it == g_shell.trayIcons.end()) {
-                        g_shell.trayIcons.push_back(TrayAppIcon{owner, uid, 0, 0, nullptr, L"", {}});
+                        TrayAppIcon ti{owner, uid, 0, 0, {}, hasGuid, nullptr, L"", {}};
+                        if (hasGuid) ti.guidItem = data->nid.guidItem;
+                        g_shell.trayIcons.push_back(std::move(ti));
                         target = &g_shell.trayIcons.back();
                     } else {
                         target = &(*it);
+                        if (owner) target->ownerHwnd = owner;
+                        if (hasGuid) { target->hasGuid = true; target->guidItem = data->nid.guidItem; }
                     }
                     if (flags & NIF_MESSAGE) target->callbackMsg = data->nid.uCallbackMessage;
                     if ((flags & NIF_ICON) && data->nid.hIcon) {
@@ -752,6 +798,13 @@ void RefreshClipListUI() {
 void CaptureClipboardText() {
     if (!g_shell.enableClipBai) return;
     if (g_shell.ignoreNextClipboard) { g_shell.ignoreNextClipboard = false; return; }
+    // Never lock or inspect the clipboard when an image or file drop is present (prevents breaking Ctrl+V image paste)
+    static const UINT cfPng = RegisterClipboardFormatW(L"PNG");
+    if (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5) ||
+        IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_HDROP) ||
+        (cfPng && IsClipboardFormatAvailable(cfPng))) {
+        return;
+    }
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(g_shell.hwndBar)) return;
     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
     std::wstring text;
@@ -1241,19 +1294,88 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
         bool hov = (static_cast<int>(i) == g_shell.startHoverRail);
         if (hov) {
             HBRUSH hb = CreateSolidBrush(RGB(36, 46, 62));
-            FillRect(mem, &rb.rc, hb);
-            DeleteObject(hb);
+            HPEN hp = CreatePen(PS_SOLID, 1, RGB(54, 68, 90));
+            HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
+            RoundRect(mem, rb.rc.left + 2, rb.rc.top + 2, rb.rc.right - 2, rb.rc.bottom - 2, 8, 8);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(hb); DeleteObject(hp);
         }
-        SetTextColor(mem, hov ? RGB(0, 195, 245) : RGB(210, 222, 236));
-        RECT tr = rb.rc;
-        DrawTextW(mem, rb.glyph, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        int cx = (rb.rc.left + rb.rc.right) / 2;
+        int cy = (rb.rc.top + rb.rc.bottom) / 2;
+        COLORREF icCol = hov ? RGB(0, 195, 245) : RGB(215, 226, 240);
+        if (rb.id == 8) icCol = hov ? RGB(245, 95, 105) : RGB(220, 130, 135);
+
+        HPEN p = CreatePen(PS_SOLID, 1, icCol);
+        HPEN p2 = CreatePen(PS_SOLID, 2, icCol);
+        HGDIOBJ op = SelectObject(mem, p);
+        HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+
+        switch (rb.id) {
+            case 1: { // ExplorerBai Folder icon
+                HBRUSH fb = CreateSolidBrush(hov ? RGB(255, 212, 92) : RGB(236, 190, 68));
+                RECT tab{cx - 8, cy - 6, cx - 1, cy - 3}, body{cx - 8, cy - 3, cx + 8, cy + 6};
+                FillRect(mem, &tab, fb); FillRect(mem, &body, fb);
+                DeleteObject(fb);
+                break;
+            }
+            case 2: { // RegBai Registry grid/cube icon
+                Rectangle(mem, cx - 7, cy - 7, cx - 1, cy - 1);
+                Rectangle(mem, cx + 1, cy - 7, cx + 7, cy - 1);
+                Rectangle(mem, cx - 7, cy + 1, cx - 1, cy + 7);
+                Rectangle(mem, cx + 1, cy + 1, cx + 7, cy + 7);
+                break;
+            }
+            case 3: { // ShellBai Hub sliders icon
+                SelectObject(mem, p2);
+                MoveToEx(mem, cx - 7, cy - 4, nullptr); LineTo(mem, cx + 7, cy - 4);
+                MoveToEx(mem, cx - 7, cy + 4, nullptr); LineTo(mem, cx + 7, cy + 4);
+                Ellipse(mem, cx - 4, cy - 7, cx + 2, cy - 1);
+                Ellipse(mem, cx - 1, cy + 1, cx + 5, cy + 7);
+                break;
+            }
+            case 4: { // Task Manager pulse/activity icon
+                SelectObject(mem, p2);
+                MoveToEx(mem, cx - 8, cy + 1, nullptr);
+                LineTo(mem, cx - 4, cy + 1);
+                LineTo(mem, cx - 1, cy - 6);
+                LineTo(mem, cx + 2, cy + 6);
+                LineTo(mem, cx + 5, cy + 1);
+                LineTo(mem, cx + 8, cy + 1);
+                break;
+            }
+            case 5: { // Command Prompt >_ icon
+                Rectangle(mem, cx - 8, cy - 6, cx + 8, cy + 6);
+                MoveToEx(mem, cx - 5, cy - 3, nullptr); LineTo(mem, cx - 1, cy); LineTo(mem, cx - 5, cy + 3);
+                MoveToEx(mem, cx + 1, cy + 3, nullptr); LineTo(mem, cx + 5, cy + 3);
+                break;
+            }
+            case 6: { // Lock padlock icon
+                Arc(mem, cx - 4, cy - 8, cx + 4, cy, cx + 4, cy - 4, cx - 4, cy - 4);
+                Rectangle(mem, cx - 6, cy - 2, cx + 6, cy + 7);
+                break;
+            }
+            case 7: { // Restart circular arrow icon
+                SelectObject(mem, p2);
+                Arc(mem, cx - 6, cy - 6, cx + 6, cy + 6, cx + 5, cy - 2, cx - 2, cy - 6);
+                MoveToEx(mem, cx + 3, cy - 6, nullptr); LineTo(mem, cx + 6, cy - 2); LineTo(mem, cx + 1, cy - 1);
+                break;
+            }
+            case 8: { // Power button icon
+                SelectObject(mem, p2);
+                Arc(mem, cx - 6, cy - 5, cx + 6, cy + 7, cx - 4, cy - 4, cx + 4, cy - 4);
+                MoveToEx(mem, cx, cy - 8, nullptr); LineTo(mem, cx, cy);
+                break;
+            }
+        }
+        SelectObject(mem, ob); SelectObject(mem, op);
+        DeleteObject(p); DeleteObject(p2);
     }
 
     // Compact All Apps & Folders list (no Pinned tiles)
     SelectObject(mem, g_shell.hBoldFont);
     SetTextColor(mem, RGB(0, 184, 230));
     RECT appHdr{58, 44, w - 12, 62};
-    DrawTextW(mem, L"ALL APPS & FOLDERS", -1, &appHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"ALL APPS & FOLDERS", -1, &appHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     const int rowH = 30;
     const int listTop = 66;
@@ -1272,7 +1394,7 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
         if (app.hIcon) DrawIconEx(mem, rowRc.left + 6, rowRc.top + 6, app.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
         SetTextColor(mem, app.isFolder ? RGB(242, 206, 110) : RGB(236, 242, 248));
         RECT tr{rowRc.left + 28, rowRc.top, rowRc.right - 6, rowRc.bottom};
-        DrawTextW(mem, app.name.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(mem, app.name.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     HPEN border = CreatePen(PS_SOLID, 1, RGB(52, 64, 82));
@@ -1305,6 +1427,18 @@ LRESULT CALLBACK StartPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 {7, L"RST", L"Restart",     {2, 370, 46, 410}},
                 {8, L"PWR", L"Shut Down",   {2, 414, 46, 454}},
             };
+            g_shell.hwndStartTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (g_shell.hwndStartTooltip) {
+                SetWindowPos(g_shell.hwndStartTooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                for (size_t i = 0; i < g_shell.startRail.size(); ++i) {
+                    TOOLINFOW ti{sizeof(ti)};
+                    ti.uFlags = TTF_SUBCLASS; ti.hwnd = hwnd; ti.uId = static_cast<UINT_PTR>(i + 1);
+                    ti.rect = g_shell.startRail[i].rc; ti.lpszText = const_cast<wchar_t*>(g_shell.startRail[i].tip);
+                    SendMessageW(g_shell.hwndStartTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+                }
+            }
             return 0;
         }
         case WM_ERASEBKGND: return 1;
@@ -1561,6 +1695,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick = false) {
                     if (ti.uVersion >= NOTIFYICON_VERSION_4) {
                         WPARAM anchor = MAKEWPARAM(static_cast<WORD>(pt.x), static_cast<WORD>(pt.y));
                         WORD idWord = static_cast<WORD>(ti.uID & 0xFFFF);
+                        PostMessageW(ti.ownerHwnd, ti.callbackMsg, anchor, MAKELPARAM(WM_MOUSEMOVE, idWord));
                         if (isRightClick) {
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, anchor, MAKELPARAM(WM_RBUTTONDOWN, idWord));
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, anchor, MAKELPARAM(WM_RBUTTONUP, idWord));
@@ -1571,9 +1706,11 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick = false) {
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, anchor, MAKELPARAM(NIN_SELECT, idWord));
                         }
                     } else {
+                        PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_MOUSEMOVE);
                         if (isRightClick) {
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_RBUTTONDOWN);
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_RBUTTONUP);
+                            PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_CONTEXTMENU);
                         } else {
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_LBUTTONDOWN);
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_LBUTTONUP);
@@ -1733,6 +1870,9 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SHELLBAI_TOGGLE_START:
             for (const auto& s : g_shell.slots) if (s.kind == BarSlotKind::Start) { TriggerSlotAction(s); break; }
             return 0;
+        case WM_SHELLBAI_TASKMGR:
+            LaunchPath(L"taskmgr.exe");
+            return 0;
 
         case WM_SHELLBAI_IPC:
             if (wp == IPC_OPEN_HUB) OpenHubWindow(false);
@@ -1742,7 +1882,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == IPC_SHUTDOWN_SHELL) DestroyWindow(hwnd);
             return 0;
 
-        case WM_CLIPBOARDUPDATE: CaptureClipboardText(); return 0;
+        case WM_CLIPBOARDUPDATE: SetTimer(hwnd, TIMER_CLIP_DEFER_ID, 90, nullptr); return 0;
         case WM_DISPLAYCHANGE: RegisterTaskbarAppBar(); LoadWallpaperAndDesktopIcons(); RebuildTaskbarSlots(true); return 0;
         case WM_SIZE: RebuildTaskbarSlots(true); return 0;
         case WM_ERASEBKGND: return 1;
@@ -1833,7 +1973,8 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_TIMER:
-            if (wp == TIMER_REFRESH_ID) { UpdateFullscreenAutoHide(); if (!g_shell.hiddenForFullscreen) { UpdateTrayStrings(); RebuildTaskbarSlots(false); } }
+            if (wp == TIMER_CLIP_DEFER_ID) { KillTimer(hwnd, TIMER_CLIP_DEFER_ID); CaptureClipboardText(); }
+            else if (wp == TIMER_REFRESH_ID) { UpdateFullscreenAutoHide(); if (!g_shell.hiddenForFullscreen) { UpdateTrayStrings(); RebuildTaskbarSlots(false); } }
             return 0;
 
         case WM_HOTKEY:
@@ -1910,6 +2051,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY: {
             KillTimer(hwnd, TIMER_REFRESH_ID);
+            KillTimer(hwnd, TIMER_CLIP_DEFER_ID);
             if (g_shell.hKbHook) { UnhookWindowsHookEx(g_shell.hKbHook); g_shell.hKbHook = nullptr; }
             if (g_shell.clipListenerActive) { RemoveClipboardFormatListener(hwnd); g_shell.clipListenerActive = false; }
             UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
@@ -1920,11 +2062,11 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SHAppBarMessage(ABM_REMOVE, &abd);
                 g_shell.appBarRegistered = false;
             }
-            for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartPopup,
+            for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartTooltip, g_shell.hwndStartPopup,
                            g_shell.hwndSearchPopup, g_shell.hwndClipPopup, g_shell.hwndVolPopup, g_shell.hwndCalPopup, g_shell.hwndNetPopup}) {
                 if (p && IsWindow(p)) DestroyWindow(p);
             }
-            g_shell.hwndDesktop = g_shell.hwndTrayHost = g_shell.hwndTooltip = nullptr;
+            g_shell.hwndDesktop = g_shell.hwndTrayHost = g_shell.hwndTooltip = g_shell.hwndStartTooltip = nullptr;
             g_shell.hwndStartPopup = g_shell.hwndSearchPopup = g_shell.hwndClipPopup = nullptr;
             g_shell.hwndVolPopup = g_shell.hwndCalPopup = g_shell.hwndNetPopup = nullptr;
 

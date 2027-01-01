@@ -23,7 +23,7 @@ namespace {
 
 constexpr UINT TIMER_RAM_ID = 1;
 constexpr int HUB_W = 780;
-constexpr int HUB_H = 548;
+constexpr int HUB_H = 588;
 constexpr int TITLEBAR_H = 44;
 
 struct ThemePalette {
@@ -89,7 +89,8 @@ enum class ToggleKey {
     SvcDiagTrack,
     SvcDoSvc,
     SvcMapsBroker,
-    SvcSpooler
+    SvcSpooler,
+    DisableMemComp
 };
 
 struct ToggleItem {
@@ -206,6 +207,7 @@ void InitToggleDefinitions() {
         {ToggleKey::SvcDoSvc,           L"Services", L"DoSvc",           L"Disable DoSvc",               L"Stops P2P Windows Update sharing",       L"DoSvc",    false, false, 1, {}},
         {ToggleKey::SvcMapsBroker,      L"Services", L"MapsBroker",      L"Disable MapsBroker",          L"Stops offline maps background service",  L"MapsBroker",false,false, 1, {}},
         {ToggleKey::SvcSpooler,         L"Services", L"Spooler",         L"Disable Print Spooler",       L"Disable if no printer is connected",     L"Spooler",  false, false, 1, {}},
+        {ToggleKey::DisableMemComp,     L"Modules",  L"DisableMemComp",  L"Disable Memory Compression",  L"Disable-MMAgent -mc (reboot to apply)",  nullptr,     false, false, 1, {}},
     };
 }
 
@@ -380,23 +382,66 @@ void RecordOriginalServiceStart(const wchar_t* svcName) {
     }
 }
 
-void ApplyServiceState(const wchar_t* svcName, bool disableIt) {
+void ApplyMemoryCompression(bool disableIt) {
+    std::wstring psCmd = disableIt
+        ? L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Disable-MMAgent -mc\""
+        : L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Enable-MMAgent -mc\"";
+    RunCommandHidden(psCmd, nullptr, 20000);
+}
+
+bool ApplyServiceState(const wchar_t* svcName, bool disableIt) {
     RecordOriginalServiceStart(svcName);
-    if (disableIt) {
-        RunCommandHidden(L"sc.exe config " + std::wstring(svcName) + L" start= disabled", nullptr, 10000);
-        RunCommandHidden(L"sc.exe stop " + std::wstring(svcName), nullptr, 10000);
-    } else {
+
+    DWORD targetStart = SERVICE_DISABLED;
+    bool targetDelayed = false;
+    if (!disableIt) {
         int orig = GetPrivateProfileIntW(L"OriginalStart", svcName, -1, g_hub.svcDefaultsIni.c_str());
         int origDelayed = GetPrivateProfileIntW(L"OriginalDelayed", svcName, 0, g_hub.svcDefaultsIni.c_str());
-        const wchar_t* mode = FactoryDefaultStartMode(svcName);
-        if (orig == 2) mode = origDelayed ? L"delayed-auto" : L"auto";
-        else if (orig == 3) mode = L"demand";
-
-        RunCommandHidden(L"sc.exe config " + std::wstring(svcName) + L" start= " + mode, nullptr, 10000);
-        if (_wcsicmp(mode, L"auto") == 0 || _wcsicmp(mode, L"delayed-auto") == 0) {
-            RunCommandHidden(L"sc.exe start " + std::wstring(svcName), nullptr, 10000);
+        if (orig == 2) { targetStart = SERVICE_AUTO_START; targetDelayed = (origDelayed != 0); }
+        else if (orig == 3) { targetStart = SERVICE_DEMAND_START; }
+        else {
+            const wchar_t* defMode = FactoryDefaultStartMode(svcName);
+            if (_wcsicmp(defMode, L"delayed-auto") == 0) { targetStart = SERVICE_AUTO_START; targetDelayed = true; }
+            else if (_wcsicmp(defMode, L"auto") == 0) { targetStart = SERVICE_AUTO_START; }
+            else { targetStart = SERVICE_DEMAND_START; }
         }
     }
+
+    bool scmOk = false;
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (hScm) {
+        DWORD access = SERVICE_CHANGE_CONFIG | (disableIt ? SERVICE_STOP : SERVICE_START);
+        SC_HANDLE hSvc = OpenServiceW(hScm, svcName, access);
+        if (!hSvc) hSvc = OpenServiceW(hScm, svcName, SERVICE_CHANGE_CONFIG);
+        if (hSvc) {
+            if (ChangeServiceConfigW(hSvc, SERVICE_NO_CHANGE, targetStart, SERVICE_NO_CHANGE,
+                                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+                scmOk = true;
+                if (targetStart == SERVICE_AUTO_START) {
+                    SERVICE_DELAYED_AUTO_START_INFO dInfo{targetDelayed ? TRUE : FALSE};
+                    ChangeServiceConfig2W(hSvc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &dInfo);
+                }
+            }
+            if (disableIt) {
+                SERVICE_STATUS st{};
+                ControlService(hSvc, SERVICE_CONTROL_STOP, &st);
+            } else if (targetStart == SERVICE_AUTO_START) {
+                StartServiceW(hSvc, 0, nullptr);
+            }
+            CloseServiceHandle(hSvc);
+        }
+        CloseServiceHandle(hScm);
+    }
+
+    // Direct registry fallback for protected/stubborn services (e.g. DoSvc)
+    if (!scmOk) {
+        std::wstring keyPath = L"SYSTEM\\CurrentControlSet\\Services\\" + std::wstring(svcName);
+        scmOk = WriteDwordValue(HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Start", targetStart);
+        if (scmOk && targetStart == SERVICE_AUTO_START) {
+            WriteDwordValue(HKEY_LOCAL_MACHINE, keyPath.c_str(), L"DelayedAutostart", targetDelayed ? 1 : 0);
+        }
+    }
+    return scmOk;
 }
 
 void ApplyManualFirstOptionalServices(bool enable) {
@@ -583,6 +628,7 @@ bool NeedsElevationForCurrentChanges() {
         if (t.key == ToggleKey::FullShell && changed) return true;
         if (t.key == ToggleKey::TiWorkerManual && (changed || t.value)) return true;
         if (t.key == ToggleKey::ManualOptionalSvcs && changed) return true;
+        if (t.key == ToggleKey::DisableMemComp && changed) return true;
         if (t.serviceName != nullptr && changed) return true;
         if (t.key == ToggleKey::RestorePoint && t.value) return true;
     }
@@ -625,6 +671,9 @@ void ApplyToggles() {
         }
         if (auto* tTi = FindToggle(ToggleKey::TiWorkerManual); tTi && (tTi->value != tTi->initialValue || tTi->value)) {
             ApplyTiWorkerManualMode(tTi->value);
+        }
+        if (auto* tMc = FindToggle(ToggleKey::DisableMemComp); tMc && tMc->value != tMc->initialValue) {
+            ApplyMemoryCompression(tMc->value);
         }
     }
 
@@ -728,7 +777,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
 
     // Column cards
     DrawRoundedRect(mem, {16, 56, 386, 408}, 12, pal.card, pal.cardBorder);
-    DrawRoundedRect(mem, {394, 56, 764, 444}, 12, pal.card, pal.cardBorder);
+    DrawRoundedRect(mem, {394, 56, 764, 488}, 12, pal.card, pal.cardBorder);
 
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.accent);
@@ -761,7 +810,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
     }
 
     // Live RAM comparison bar (compact card under left column)
-    RECT ramCard{16, 416, 386, 488};
+    RECT ramCard{16, 416, 386, 532};
     DrawRoundedRect(mem, ramCard, 10, pal.card, pal.cardBorder);
     wchar_t ramLine[128]{};
     swprintf_s(ramLine, L"RAM: Stock %.0f MB  vs  ShellBai %.1f MB", g_hub.stockMB, g_hub.suiteMB);
@@ -782,11 +831,11 @@ void PaintHub(HWND hwnd, HDC hdc) {
     DrawTextW(mem, L"Real-time working set comparison (auto-refreshes every 2s)", -1, &rSub, DT_LEFT | DT_SINGLELINE);
 
     // Compact status strip under right column
-    RECT stCard{394, 452, 764, 488};
+    RECT stCard{394, 496, 764, 532};
     DrawRoundedRect(mem, stCard, 10, pal.card, pal.cardBorder);
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.muted);
-    RECT stTxt{406, 456, 754, 484};
+    RECT stTxt{406, 500, 754, 528};
     DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Action buttons
@@ -1126,9 +1175,11 @@ void RunRestoreServices(bool silent) {
     }
     ApplyManualFirstOptionalServices(false);
     ApplyTiWorkerManualMode(false);
+    ApplyMemoryCompression(false);
 
     WritePrivateProfileStringW(L"Modules", L"TiWorkerManual", L"0", g_hub.iniPath.c_str());
     WritePrivateProfileStringW(L"Modules", L"ManualOptSvcs", L"0", g_hub.iniPath.c_str());
+    WritePrivateProfileStringW(L"Modules", L"DisableMemComp", L"0", g_hub.iniPath.c_str());
     ClearPendingSelections();
 }
 
