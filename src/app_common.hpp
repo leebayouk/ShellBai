@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.3"
+#define SHELLBAI_VERSION_W L"1.0.4"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -28,7 +28,8 @@ enum ShellBaiIpcCmd : WPARAM {
     IPC_OPEN_SHELL = 2,
     IPC_OPEN_EXPLORER = 3,
     IPC_OPEN_REG = 4,
-    IPC_RELOAD_CONFIG = 5
+    IPC_RELOAD_CONFIG = 5,
+    IPC_SHUTDOWN_SHELL = 6
 };
 
 inline HMENU ToMenuId(int id) {
@@ -44,6 +45,17 @@ inline HICON LoadAppIcon(bool smallIcon = false) {
 inline void AllowIpcMessages(HWND hwnd) {
     CHANGEFILTERSTRUCT cfs{sizeof(cfs), 0};
     ChangeWindowMessageFilterEx(hwnd, WM_SHELLBAI_IPC, MSGFLT_ALLOW, &cfs);
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, &cfs);
+}
+
+inline void InitShellFileIcons() {
+    HMODULE hShell = GetModuleHandleW(L"shell32.dll");
+    if (!hShell) hShell = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hShell) return;
+    using fnFileIconInit = BOOL(WINAPI*)(BOOL);
+    if (auto initFn = reinterpret_cast<fnFileIconInit>(GetProcAddress(hShell, MAKEINTRESOURCEA(660)))) {
+        initFn(TRUE);
+    }
 }
 
 inline void InitWin32DarkMode() {
@@ -52,7 +64,7 @@ inline void InitWin32DarkMode() {
     using fnSetPreferredAppMode = int(WINAPI*)(int);
     using fnFlushMenuThemes = void(WINAPI*)();
     if (auto setMode = reinterpret_cast<fnSetPreferredAppMode>(GetProcAddress(hUx, MAKEINTRESOURCEA(135)))) {
-        setMode(2); // ForceDark for context menus and dark Win32 controls
+        setMode(2);
     }
     if (auto flushMenus = reinterpret_cast<fnFlushMenuThemes>(GetProcAddress(hUx, MAKEINTRESOURCEA(136)))) {
         flushMenus();
@@ -62,8 +74,8 @@ inline void InitWin32DarkMode() {
 inline void ApplyDarkModeToWindow(HWND hwnd) {
     if (!hwnd) return;
     BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
-    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark)); // Fallback for Win10 1903-1909
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
     HMODULE hUx = GetModuleHandleW(L"uxtheme.dll");
     if (hUx) {
         using fnAllowDark = bool(WINAPI*)(HWND, bool);
@@ -103,6 +115,7 @@ inline void TrimProcessWorkingSet() {
 
 void OpenHubWindow(bool autoApplyPending = false);
 void OpenShellTaskbar();
+void CloseShellTaskbar();
 void OpenExplorerWindow();
 void OpenExplorerAtPath(const std::wstring& path);
 void OpenRegWindow();

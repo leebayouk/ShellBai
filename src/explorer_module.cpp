@@ -200,11 +200,18 @@ void EnsureEntryShellInfo(FileEntry& entry) {
     SHFILEINFOW sfi{};
     DWORD attrs = entry.isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
     std::wstring dummyName = entry.isDir ? L"folder" : (L"file" + entry.extLower);
-    if (SHGetFileInfoW(dummyName.c_str(), attrs, &sfi, sizeof(sfi), SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_TYPENAME | SHGFI_SMALLICON)) {
+    if (SHGetFileInfoW(dummyName.c_str(), attrs, &sfi, sizeof(sfi), SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_TYPENAME | SHGFI_SMALLICON) && sfi.iIcon >= 0) {
         entry.iconIndex = sfi.iIcon; entry.typeStr = sfi.szTypeName;
         g_exp.extCache.emplace(cacheKey, CachedIconType{sfi.iIcon, sfi.szTypeName});
     } else {
-        entry.iconIndex = 0; entry.typeStr = entry.isDir ? L"File folder" : L"File";
+        std::wstring full = g_exp.currentPath;
+        if (!full.empty() && full.back() != L'\\') full += L'\\';
+        full += entry.name;
+        if (SHGetFileInfoW(full.c_str(), entry.attributes, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_TYPENAME | SHGFI_SMALLICON)) {
+            entry.iconIndex = sfi.iIcon; entry.typeStr = sfi.szTypeName;
+        } else {
+            entry.iconIndex = 0; entry.typeStr = entry.isDir ? L"File folder" : L"File";
+        }
     }
 }
 
@@ -867,8 +874,9 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_exp.hSmallFont = g_exp.hFont;
             }
 
+            InitShellFileIcons();
             SHFILEINFOW sfi{};
-            g_exp.hSysImageList = reinterpret_cast<HIMAGELIST>(SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON));
+            g_exp.hSysImageList = reinterpret_cast<HIMAGELIST>(SHGetFileInfoW(L"C:\\", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON));
 
             g_exp.hwndAddress = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, ToMenuId(ID_EDIT_ADDRESS), hInst, nullptr);
             SHAutoComplete(g_exp.hwndAddress, SHACF_FILESYS_DIRS);

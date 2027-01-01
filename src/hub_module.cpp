@@ -322,10 +322,12 @@ bool WriteDwordValue(HKEY root, const wchar_t* subKey, const wchar_t* valueName,
 }
 
 void DeleteRegValueSafe(HKEY root, const wchar_t* subKey, const wchar_t* valueName) {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
-        RegDeleteValueW(hKey, valueName);
-        RegCloseKey(hKey);
+    for (REGSAM view : {KEY_SET_VALUE | KEY_WOW64_64KEY, KEY_SET_VALUE | KEY_WOW64_32KEY}) {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(root, subKey, 0, view, &hKey) == ERROR_SUCCESS) {
+            RegDeleteValueW(hKey, valueName);
+            RegCloseKey(hKey);
+        }
     }
 }
 
@@ -623,6 +625,8 @@ void ApplyToggles() {
             DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"Shell");
             WriteRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\system.ini\\boot",
                            L"Shell", L"SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+            CloseShellTaskbar();
+            if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) { PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0); Sleep(200); }
             if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
                 ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
             }
@@ -808,8 +812,10 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
             break;
         case ActionId::RestoreBtn:
             if (!IsProcessElevated()) {
-                if (MessageBoxW(hwnd, L"Restoring stock Windows services and shell requires Administrator rights.\nRelaunch as Administrator?", L"Restore Stock", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                if (MessageBoxW(hwnd, L"Restoring stock Windows services and shell requires Administrator rights.\nRelaunch as Administrator and restore now?", L"Restore Stock", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                    CloseShellTaskbar();
                     ShellExecuteW(hwnd, L"runas", GetExePath().c_str(), L"--panic", GetExeDirectory().c_str(), SW_SHOWNORMAL);
+                    DestroyWindow(hwnd);
                 }
             } else {
                 RunPanicRestore(false);
@@ -1028,7 +1034,26 @@ void RunPanicRestore(bool silent) {
     WritePrivateProfileStringW(L"Modules", L"ManualOptSvcs", L"0", g_hub.iniPath.c_str());
     ClearPendingSelections();
 
-    ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    // Shut down any running ShellBai taskbar/desktop in this or another instance BEFORE restarting explorer.exe
+    CloseShellTaskbar();
+    if (HWND bar = FindWindowW(L"ShellBaiTaskbar", nullptr)) {
+        PostMessageW(bar, WM_SHELLBAI_IPC, IPC_SHUTDOWN_SHELL, 0);
+        Sleep(250);
+    }
+
+    // Ensure stock explorer.exe is running and its taskbar is visible
+    if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        for (int i = 0; i < 20; ++i) {
+            Sleep(150);
+            if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                ShowWindow(tray, SW_SHOW);
+                break;
+            }
+        }
+    } else if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        ShowWindow(tray, SW_SHOW);
+    }
 }
 
 bool IsHubWindowOpen() {

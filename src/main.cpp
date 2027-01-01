@@ -12,6 +12,7 @@ void RequestQuitIfNoWindows() {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     InitWin32DarkMode();
+    InitShellFileIcons();
     std::wstring cmd = lpCmdLine ? lpCmdLine : L"";
 
     if (cmd.find(L"--panic") != std::wstring::npos) {
