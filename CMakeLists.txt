@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ShellBai VERSION 2.0.0 LANGUAGES CXX)
+project(ShellBai VERSION 2.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,7 +27,7 @@ target_compile_definitions(ShellBai PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    SHELLBAI_VERSION_W=L"2.0.0"
+    SHELLBAI_VERSION_W=L"2.0.1"
     SHELLBAI_GITHUB_OWNER_W=L"leebayouk"
     SHELLBAI_GITHUB_REPO_W=L"ShellBai"
 )

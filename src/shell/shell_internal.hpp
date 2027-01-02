@@ -67,6 +67,7 @@ constexpr UINT WM_SHELLBAI_WIND = WM_APP + 111;
 constexpr UINT WM_SHELLBAI_SNAP = WM_APP + 112;
 constexpr UINT WM_SHELLBAI_SHCHANGE = WM_APP + 113;
 constexpr UINT WM_SHELLBAI_MEDIA_KEY = WM_APP + 114;
+constexpr UINT WM_SHELLBAI_ACTIVATE_HWND = WM_APP + 115;
 constexpr PROPERTYKEY kPkeyAppUserModelId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
 
 enum ShellControlId : int {
@@ -85,6 +86,7 @@ enum ShellControlId : int {
     ID_NET_ADAPTERS = 5101,
     ID_RUN_COMBO = 5201,
     ID_RUN_ADMIN,
+    ID_RUN_ADMIN_LBL,
     ID_RUN_OK,
     ID_RUN_BROWSE,
     ID_RUN_CANCEL,
@@ -342,6 +344,8 @@ struct ShellState {
     HWND hwndCustomize = nullptr;
     HWND runCombo = nullptr;
     HWND runAdminChk = nullptr;
+    HBRUSH hRunDlgBg = nullptr;
+    HBRUSH hRunDlgInput = nullptr;
 
     HWND startSearchEdit = nullptr;
     HWND searchEdit = nullptr;
@@ -646,6 +650,8 @@ HICON ExtractStockIconHD(SHSTOCKICONID siid);
 Gdiplus::Bitmap* GetCachedDeskCrispIcon(HICON hIcon, int targetPx);
 void ClearDesktopItems();
 void RefreshRecycleBinIconOnly();
+void OpenRecycleBinFolder();
+void OpenOrToggleStartMenu();
 void LoadWallpaperAndDesktopIcons();
 void OpenNativeWallpaperPicker(HWND owner);
 void OpenNativeDisplaySettingsDialog(HWND owner);

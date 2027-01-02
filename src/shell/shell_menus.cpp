@@ -369,14 +369,16 @@ void StartPopupSlideFadeAnim(HWND popup, int x, int targetY, int w, int h) {
     g_shell.animPopupHwnd = popup;
     g_shell.animX = std::max<int>(0, x);
     g_shell.animTargetY = std::max<int>(0, targetY);
-    g_shell.animStartY = g_shell.animTargetY + 10;
+    g_shell.animStartY = g_shell.animTargetY + 6;
     g_shell.animW = w;
     g_shell.animH = h;
     QueryPerformanceFrequency(&g_shell.animFreqQpc);
     QueryPerformanceCounter(&g_shell.animStartQpc);
     g_shell.animActive = true;
-    SetLayeredWindowAttributes(popup, 0, 56, LWA_ALPHA);
+    SetLayeredWindowAttributes(popup, 0, 160, LWA_ALPHA);
     SetWindowPos(popup, HWND_TOPMOST, g_shell.animX, g_shell.animStartY, w, h, SWP_SHOWWINDOW);
+    InvalidateRect(popup, nullptr, FALSE);
+    UpdateWindow(popup);
     SetTimer(g_shell.hwndBar, TIMER_POPUP_ANIM_ID, 16, nullptr);
 }
 
@@ -391,12 +393,12 @@ void StepPopupSlideFadeAnim() {
     QueryPerformanceCounter(&now);
     double elapsedMs = (g_shell.animFreqQpc.QuadPart > 0)
         ? (static_cast<double>(now.QuadPart - g_shell.animStartQpc.QuadPart) * 1000.0 / static_cast<double>(g_shell.animFreqQpc.QuadPart))
-        : 130.0;
-    double t = std::clamp<double>(elapsedMs / 130.0, 0.0, 1.0);
-    double ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t); // Cubic ease-out
+        : 75.0;
+    double t = std::clamp<double>(elapsedMs / 75.0, 0.0, 1.0);
+    double ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
 
     int curY = g_shell.animStartY + static_cast<int>((g_shell.animTargetY - g_shell.animStartY) * ease + 0.5);
-    BYTE alpha = static_cast<BYTE>(56 + static_cast<int>((250 - 56) * ease + 0.5));
+    BYTE alpha = static_cast<BYTE>(160 + static_cast<int>((255 - 160) * ease + 0.5));
     SetLayeredWindowAttributes(g_shell.animPopupHwnd, 0, alpha, LWA_ALPHA);
     SetWindowPos(g_shell.animPopupHwnd, HWND_TOPMOST, g_shell.animX, curY, g_shell.animW, g_shell.animH, SWP_NOACTIVATE);
 
@@ -411,13 +413,19 @@ void StepPopupSlideFadeAnim() {
 void TogglePopup(HWND popup, int x, int y, int w, int h) {
     if (!popup) return;
     bool wasVisible = IsWindowVisible(popup) != FALSE;
-    bool justClosed = (!wasVisible && g_shell.lastPopupHiddenHwnd == popup && (GetTickCount64() - g_shell.lastPopupHiddenTick) < 220);
+    bool justClosed = (!wasVisible && g_shell.lastPopupHiddenHwnd == popup && (GetTickCount64() - g_shell.lastPopupHiddenTick) < 160);
     g_shell.lastPopupHiddenHwnd = nullptr;
     CloseAllPopups();
     if (!wasVisible && !justClosed) {
-        AllowSetForegroundWindow(GetCurrentProcessId());
+        HWND fg = GetForegroundWindow();
+        DWORD curTid = GetCurrentThreadId();
+        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        AllowSetForegroundWindow(ASFW_ANY);
+        bool attached = (fg && fgTid && fgTid != curTid && !IsHungAppWindow(fg)) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
         StartPopupSlideFadeAnim(popup, x, y, w, h);
         SetForegroundWindow(popup);
+        SetActiveWindow(popup);
+        if (attached) AttachThreadInput(curTid, fgTid, FALSE);
     }
 }
 
@@ -1337,10 +1345,10 @@ void PaintVolumeFlyout(HWND hwnd, HDC hdc) {
                 bool mH = (g_shell.volHoverMediaBtn == m);
                 Gdiplus::GraphicsPath mbp;
                 AddRoundedRectPath(mbp, static_cast<float>(mx), static_cast<float>(my), static_cast<float>(mbw), 24.0f, 6.0f);
-                Gdiplus::SolidBrush mBg(mH ? Gdiplus::Color(255, 42, 52, 70) : Gdiplus::Color(255, 26, 32, 44));
-                Gdiplus::Pen mBd(mH ? GdipAccent(255) : Gdiplus::Color(255, 44, 54, 72), 1.0f);
-                g.FillPath(&mBg, &mbp);
-                g.DrawPath(&mBd, &mbp);
+                Gdiplus::SolidBrush mediaBg(mH ? Gdiplus::Color(255, 42, 52, 70) : Gdiplus::Color(255, 26, 32, 44));
+                Gdiplus::Pen mediaBd(mH ? GdipAccent(255) : Gdiplus::Color(255, 44, 54, 72), 1.0f);
+                g.FillPath(&mediaBg, &mbp);
+                g.DrawPath(&mediaBd, &mbp);
 
                 float bx = mx + mbw * 0.5f, by = my + 12.0f;
                 Gdiplus::Color ic = mH ? GdipAccent(255) : Gdiplus::Color(255, 224, 234, 246);
@@ -1715,15 +1723,24 @@ LRESULT CALLBACK RunDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             ApplyDarkPopupStyle(hwnd);
+            if (g_shell.hRunDlgBg) DeleteObject(g_shell.hRunDlgBg);
+            if (g_shell.hRunDlgInput) DeleteObject(g_shell.hRunDlgInput);
+            g_shell.hRunDlgBg = CreateSolidBrush(RGB(26, 31, 42));
+            g_shell.hRunDlgInput = CreateSolidBrush(RGB(38, 46, 62));
+
             HINSTANCE hInst = GetModuleHandleW(nullptr);
             HWND lbl = CreateWindowExW(0, L"STATIC", L"Type a program, folder, or command (Ctrl+Shift+Enter = Admin):",
                 WS_CHILD | WS_VISIBLE, 14, 12, 392, 18, hwnd, nullptr, hInst, nullptr);
             g_shell.runCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
                 14, 36, 392, 220, hwnd, ToMenuId(ID_RUN_COMBO), hInst, nullptr);
-            g_shell.runAdminChk = CreateWindowExW(0, L"BUTTON", L"Run as Administrator",
+            // Separate 16x16 checkbox + clickable bright STATIC label (immune to Win32 dark-mode black checkbox text bug)
+            g_shell.runAdminChk = CreateWindowExW(0, L"BUTTON", L"",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                14, 70, 175, 22, hwnd, ToMenuId(ID_RUN_ADMIN), hInst, nullptr);
+                14, 71, 16, 18, hwnd, ToMenuId(ID_RUN_ADMIN), hInst, nullptr);
+            HWND chkLbl = CreateWindowExW(0, L"STATIC", L"Run as Administrator",
+                WS_CHILD | WS_VISIBLE | SS_NOTIFY,
+                36, 71, 165, 18, hwnd, ToMenuId(ID_RUN_ADMIN_LBL), hInst, nullptr);
             HWND bOk = CreateWindowExW(0, L"BUTTON", L"Run", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
                 160, 102, 78, 28, hwnd, ToMenuId(ID_RUN_OK), hInst, nullptr);
             HWND bBrowse = CreateWindowExW(0, L"BUTTON", L"Browse...", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
@@ -1731,10 +1748,11 @@ LRESULT CALLBACK RunDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND bCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 330, 102, 76, 28, hwnd, ToMenuId(ID_RUN_CANCEL), hInst, nullptr);
 
-            for (HWND c : {lbl, g_shell.runCombo, g_shell.runAdminChk, bOk, bBrowse, bCancel}) {
+            for (HWND c : {lbl, g_shell.runCombo, g_shell.runAdminChk, chkLbl, bOk, bBrowse, bCancel}) {
                 SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_shell.hFont), TRUE);
                 SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
             }
+            SetWindowTheme(g_shell.runAdminChk, L"", L"");
 
             auto hist = LoadRunHistory();
             for (const auto& item : hist) {
@@ -1743,13 +1761,32 @@ LRESULT CALLBACK RunDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!hist.empty()) SendMessageW(g_shell.runCombo, CB_SETCURSEL, 0, 0);
             return 0;
         }
+        case WM_ERASEBKGND: {
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_shell.hRunDlgBg ? g_shell.hRunDlgBg : g_shell.hPopupBg);
+            return 1;
+        }
         case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLORLISTBOX: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, RGB(244, 248, 255));
+            SetBkColor(hdc, RGB(38, 46, 62));
+            return reinterpret_cast<LRESULT>(g_shell.hRunDlgInput ? g_shell.hRunDlgInput : g_shell.hPopupInput);
+        }
         case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN:
-            return HandleDarkCtlColor(msg, wp);
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, RGB(240, 246, 252));
+            SetBkColor(hdc, RGB(26, 31, 42));
+            return reinterpret_cast<LRESULT>(g_shell.hRunDlgBg ? g_shell.hRunDlgBg : g_shell.hPopupBg);
+        }
         case WM_COMMAND: {
             int id = LOWORD(wp);
+            if (id == ID_RUN_ADMIN_LBL && HIWORD(wp) == STN_CLICKED && g_shell.runAdminChk) {
+                LRESULT cur = SendMessageW(g_shell.runAdminChk, BM_GETCHECK, 0, 0);
+                SendMessageW(g_shell.runAdminChk, BM_SETCHECK, (cur == BST_CHECKED) ? BST_UNCHECKED : BST_CHECKED, 0);
+                return 0;
+            }
             if (id == ID_RUN_OK) { SubmitRunDialog(hwnd, false); return 0; }
             if (id == ID_RUN_CANCEL) { DestroyWindow(hwnd); return 0; }
             if (id == ID_RUN_BROWSE) {
@@ -1776,6 +1813,8 @@ LRESULT CALLBACK RunDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            if (g_shell.hRunDlgBg) { DeleteObject(g_shell.hRunDlgBg); g_shell.hRunDlgBg = nullptr; }
+            if (g_shell.hRunDlgInput) { DeleteObject(g_shell.hRunDlgInput); g_shell.hRunDlgInput = nullptr; }
             g_shell.hwndRunDlg = nullptr;
             g_shell.runCombo = nullptr;
             g_shell.runAdminChk = nullptr;

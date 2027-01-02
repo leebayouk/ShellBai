@@ -952,17 +952,37 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
 }
 
 
+void OpenOrToggleStartMenu() {
+    if (!g_shell.hwndBar || !g_shell.hwndStartPopup) return;
+    g_shell.idleTrimTicks = 0;
+    g_shell.idleTrimmed = false;
+    ShowTaskbarImmediately();
+    if (!g_shell.shortcutsLoaded && !g_shell.shortcutsLoading) StartAsyncShortcutPreload();
+    RECT barRc{}; GetWindowRect(g_shell.hwndBar, &barRc);
+    int startX = 4;
+    for (const auto& sl : g_shell.slots) {
+        if (sl.kind == BarSlotKind::Start) {
+            startX = std::max<int>(4, static_cast<int>(barRc.left) + static_cast<int>(sl.rc.left));
+            break;
+        }
+    }
+    int maxLeft = std::max<int>(4, static_cast<int>(barRc.right) - 344);
+    startX = std::clamp<int>(startX, 4, maxLeft);
+    SetWindowTextW(g_shell.startSearchEdit, L"");
+    FilterStartApps(false);
+    TogglePopup(g_shell.hwndStartPopup, startX, barRc.top - 464, 340, 460);
+    if (IsWindowVisible(g_shell.hwndStartPopup)) {
+        SetFocus(g_shell.startSearchEdit);
+    }
+}
+
 void TriggerSlotAction(const BarSlot& s, bool isRightClick) {
     g_shell.idleTrimTicks = 0;
     g_shell.idleTrimmed = false;
     RECT barRc{}; GetWindowRect(g_shell.hwndBar, &barRc);
     switch (s.kind) {
         case BarSlotKind::Start:
-            if (!g_shell.shortcutsLoaded && !g_shell.shortcutsLoading) StartAsyncShortcutPreload();
-            SetWindowTextW(g_shell.startSearchEdit, L"");
-            FilterStartApps(false);
-            TogglePopup(g_shell.hwndStartPopup, 0, barRc.top - 462, 340, 460);
-            SetFocus(g_shell.startSearchEdit);
+            OpenOrToggleStartMenu();
             break;
         case BarSlotKind::Search:
             if (!g_shell.shortcutsLoaded && !g_shell.shortcutsLoading) StartAsyncShortcutPreload();
@@ -1790,21 +1810,22 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
             bool cHov = (static_cast<int>(i) == g_shell.hoverCardIdx);
             bool xHov = (static_cast<int>(i) == g_shell.hoverCloseIdx);
 
-            Gdiplus::GraphicsPath cp;
-            AddRoundedRectPath(cp, static_cast<float>(item.cardRc.left), static_cast<float>(item.cardRc.top),
-                static_cast<float>(item.cardRc.right - item.cardRc.left), static_cast<float>(item.cardRc.bottom - item.cardRc.top), 8.0f);
-            Gdiplus::SolidBrush cBg(cHov ? Gdiplus::Color(255, 32, 42, 58) : Gdiplus::Color(255, 22, 27, 38));
-            Gdiplus::Pen cBd(cHov ? GdipAccent(255) : Gdiplus::Color(255, 44, 54, 72), 1.0f);
-            g.FillPath(&cBg, &cp);
-            g.DrawPath(&cBd, &cp);
+            // Subtle hover tint only when multi-window or hovered (no heavy nested card boxes)
+            if (cHov) {
+                Gdiplus::GraphicsPath cp;
+                AddRoundedRectPath(cp, static_cast<float>(item.cardRc.left), static_cast<float>(item.cardRc.top),
+                    static_cast<float>(item.cardRc.right - item.cardRc.left), static_cast<float>(item.cardRc.bottom - item.cardRc.top), 7.0f);
+                Gdiplus::SolidBrush cBg(GdipColor(ShellHoverColor(), 110));
+                g.FillPath(&cBg, &cp);
+            }
 
             if (item.hIcon) {
-                DrawIconEx(mem, item.cardRc.left + 8, item.cardRc.top + 6, item.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
+                DrawIconEx(mem, item.cardRc.left + 6, item.cardRc.top + 4, item.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
             }
 
             SelectObject(mem, g_shell.hSmallFont);
             SetTextColor(mem, RGB(236, 242, 248));
-            RECT tr{item.cardRc.left + (item.hIcon ? 28 : 8), item.cardRc.top + 2, item.closeRc.left - 4, item.cardRc.top + 26};
+            RECT tr{item.cardRc.left + (item.hIcon ? 26 : 6), item.cardRc.top, item.closeRc.left - 4, item.cardRc.top + 24};
             DrawTextW(mem, item.title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             if (xHov) {
@@ -1816,17 +1837,11 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
             }
             float xcx = (item.closeRc.left + item.closeRc.right) * 0.5f;
             float xcy = (item.closeRc.top + item.closeRc.bottom) * 0.5f;
-            Gdiplus::Pen xPen(xHov ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 175, 190, 210), 1.45f);
+            Gdiplus::Pen xPen(xHov ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 168, 184, 206), 1.4f);
             xPen.SetStartCap(Gdiplus::LineCapRound); xPen.SetEndCap(Gdiplus::LineCapRound);
-            g.DrawLine(&xPen, xcx - 3.2f, xcy - 3.2f, xcx + 3.2f, xcy + 3.2f);
-            g.DrawLine(&xPen, xcx + 3.2f, xcy - 3.2f, xcx - 3.2f, xcy + 3.2f);
+            g.DrawLine(&xPen, xcx - 3.0f, xcy - 3.0f, xcx + 3.0f, xcy + 3.0f);
+            g.DrawLine(&xPen, xcx + 3.0f, xcy - 3.0f, xcx - 3.0f, xcy + 3.0f);
 
-            // Preview area backdrop (live DWM thumbnail composites directly onto this rect)
-            Gdiplus::SolidBrush tBg(Gdiplus::Color(255, 12, 15, 22));
-            g.FillRectangle(&tBg, static_cast<INT>(item.thumbRc.left), static_cast<INT>(item.thumbRc.top),
-                static_cast<INT>(item.thumbRc.right - item.thumbRc.left), static_cast<INT>(item.thumbRc.bottom - item.thumbRc.top));
-
-            // If window is minimized or DWM thumbnail unavailable, render crisp centered icon placeholder
             if (!item.hThumb && item.hIcon) {
                 int tx = (item.thumbRc.left + item.thumbRc.right) / 2 - 16;
                 int ty = (item.thumbRc.top + item.thumbRc.bottom) / 2 - 16;
@@ -1836,13 +1851,19 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
                     DrawIconEx(mem, tx, ty, item.hIcon, 32, 32, 0, nullptr, DI_NORMAL);
                 }
             }
+            if (i + 1 < g_shell.hoverThumbs.size()) {
+                Gdiplus::Pen div(GdipColor(ShellBorderColor(), 180), 1.0f);
+                float dx = static_cast<float>(item.cardRc.right + 3);
+                g.DrawLine(&div, dx, 8.0f, dx, static_cast<float>(h - 8));
+            }
         }
-    }
 
-    HPEN bd = CreatePen(PS_SOLID, 1, ShellBorderColor());
-    HGDIOBJ op = SelectObject(mem, bd), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
-    Rectangle(mem, 0, 0, w, h);
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(bd);
+        // Single clean rounded outer border
+        Gdiplus::GraphicsPath outer;
+        AddRoundedRectPath(outer, 0.5f, 0.5f, static_cast<float>(w - 1), static_cast<float>(h - 1), 8.0f);
+        Gdiplus::Pen obd(GdipColor(ShellBorderColor(), 255), 1.0f);
+        g.DrawPath(&obd, &outer);
+    }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -1915,7 +1936,7 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
     KillTimer(g_shell.hwndBar, TIMER_HOVER_CARD_HIDE_ID);
     UnregisterHoverThumbnails();
 
-    const int cardW = 192, cardH = 134, gap = 8, pad = 8;
+    const int cardW = 184, cardH = 124, gap = 6, pad = 6;
     int count = static_cast<int>(validWins.size());
     int totalW = pad * 2 + count * cardW + (count - 1) * gap;
     int totalH = pad * 2 + cardH;
@@ -1947,8 +1968,8 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
         else item.title = s.label;
         item.hIcon = s.hIcon ? s.hIcon : GetFastIconForWindow(target);
         item.cardRc = {cx, pad, cx + cardW, pad + cardH};
-        item.closeRc = {cx + cardW - 24, pad + 4, cx + cardW - 4, pad + 24};
-        item.thumbRc = {cx + 6, pad + 28, cx + cardW - 6, pad + cardH - 6};
+        item.closeRc = {cx + cardW - 22, pad + 2, cx + cardW - 2, pad + 22};
+        item.thumbRc = {cx + 4, pad + 26, cx + cardW - 4, pad + cardH - 4};
 
         if (!IsIconic(target)) {
             HTHUMBNAIL ht = nullptr;
@@ -1987,6 +2008,7 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
     int anchorX = static_cast<int>(barRc.left) + (static_cast<int>(s.rc.left) + static_cast<int>(s.rc.right)) / 2;
     int x = std::clamp<int>(anchorX - totalW / 2, 6, std::max<int>(6, static_cast<int>(barRc.right) - totalW - 6));
     int y = std::max<int>(6, static_cast<int>(barRc.top) - totalH - 6);
+    SetWindowRgn(g_shell.hwndHoverCard, CreateRoundRectRgn(0, 0, totalW + 1, totalH + 1, 16, 16), TRUE);
     SetWindowPos(g_shell.hwndHoverCard, HWND_TOPMOST, x, y, totalW, totalH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_shell.hwndHoverCard, nullptr, FALSE);
 }
@@ -2024,6 +2046,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CreateTrayReceiverIfStockAbsent(GetModuleHandleW(nullptr));
             LoadPinnedAppsOnceOrFromIni();
             LoadWallpaperAndDesktopIcons();
+            StartAsyncShortcutPreload();
 
             RegisterHotKey(hwnd, HOTKEY_SEARCH_ID, MOD_CONTROL, VK_SPACE);
             RegisterHotKey(hwnd, HOTKEY_START_ID, MOD_CONTROL | MOD_SHIFT, VK_SPACE);
@@ -2077,12 +2100,19 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SnapForegroundWindow(wp);
             return 0;
         case WM_SHELLBAI_TOGGLE_START:
-            ShowTaskbarImmediately();
-            for (const auto& s : g_shell.slots) if (s.kind == BarSlotKind::Start) { TriggerSlotAction(s); break; }
+            OpenOrToggleStartMenu();
             return 0;
+        case WM_SHELLBAI_ACTIVATE_HWND: {
+            HWND target = reinterpret_cast<HWND>(lp);
+            if (target && IsWindow(target)) ActivateWindowCleanly(target);
+            return 0;
+        }
         case WM_SHELLBAI_FG_CHANGED:
             UpdateFullscreenAutoHide();
-            if (!g_shell.hiddenForFullscreen) RebuildTaskbarSlots(false);
+            if (!g_shell.hiddenForFullscreen) {
+                RebuildTaskbarSlots(false);
+                RefreshRecycleBinIconOnly();
+            }
             return 0;
         case WM_SHELLBAI_TASKMGR:
             LaunchPath(L"taskmgr.exe");
@@ -2417,7 +2447,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!g_shell.hiddenForFullscreen) {
                     UpdateTrayStrings(false);
                     RebuildTaskbarSlots(false);
-                    if ((++g_shell.rbPollTick % 2) == 0) RefreshRecycleBinIconOnly();
+                    RefreshRecycleBinIconOnly();
                     bool anyOpen = (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup)) ||
                                    (g_shell.hwndVolPopup && IsWindowVisible(g_shell.hwndVolPopup)) ||
                                    (g_shell.hwndCalPopup && IsWindowVisible(g_shell.hwndCalPopup)) ||

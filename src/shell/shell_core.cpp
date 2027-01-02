@@ -960,32 +960,76 @@ void BuildDesktopWallpaperCache(int w, int h, bool forceReload) {
 }
 
 bool IsRecycleBinNonEmpty() {
-    PIDLIST_ABSOLUTE pidlRb = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidlRb)) && pidlRb) {
-        IShellFolder* pFolder = nullptr;
-        bool checked = false;
-        bool hasAny = false;
-        if (SUCCEEDED(SHBindToObject(nullptr, pidlRb, nullptr, IID_PPV_ARGS(&pFolder))) && pFolder) {
-            IEnumIDList* pEnum = nullptr;
-            if (SUCCEEDED(pFolder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &pEnum)) && pEnum) {
-                PITEMID_CHILD item = nullptr;
-                ULONG fetched = 0;
-                if (pEnum->Next(1, &item, &fetched) == S_OK && fetched > 0) {
-                    hasAny = true;
-                    ILFree(item);
-                }
-                pEnum->Release();
-                checked = true;
+    // Query NTFS $Recycle.Bin metadata directly across fixed/removable drives (sub-ms, zero shell cache lag)
+    wchar_t drives[512]{};
+    DWORD len = GetLogicalDriveStringsW(511, drives);
+    if (len > 0 && len < 512) {
+        bool queriedAny = false;
+        for (const wchar_t* d = drives; *d; d += wcslen(d) + 1) {
+            UINT dt = GetDriveTypeW(d);
+            if (dt != DRIVE_FIXED && dt != DRIVE_REMOVABLE) continue;
+            SHQUERYRBINFO rb{};
+            rb.cbSize = sizeof(rb);
+            if (SUCCEEDED(SHQueryRecycleBinW(d, &rb))) {
+                queriedAny = true;
+                if (rb.i64NumItems > 0) return true;
             }
-            pFolder->Release();
         }
-        ILFree(pidlRb);
-        if (checked) return hasAny;
+        if (queriedAny) return false;
     }
 
     SHQUERYRBINFO rb{};
     rb.cbSize = sizeof(rb);
     return SUCCEEDED(SHQueryRecycleBinW(nullptr, &rb)) && rb.i64NumItems > 0;
+}
+
+HWND FindOpenRecycleBinWindow() {
+    HWND found = nullptr;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(h)) return TRUE;
+        wchar_t cls[64]{};
+        if (GetClassNameW(h, cls, 64) <= 0 || _wcsicmp(cls, L"CabinetWClass") != 0) return TRUE;
+        wchar_t title[128]{};
+        if (InternalGetWindowText(h, title, 128) > 0 && _wcsicmp(title, L"Recycle Bin") == 0) {
+            *reinterpret_cast<HWND*>(lp) = h;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+void OpenRecycleBinFolder() {
+    if (HWND existing = FindOpenRecycleBinWindow()) {
+        ActivateWindowCleanly(existing);
+        return;
+    }
+
+    AllowSetForegroundWindow(ASFW_ANY);
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_ASYNCOK | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = g_shell.hwndBar;
+    sei.lpVerb = L"open";
+    sei.lpFile = L"explorer.exe";
+    sei.lpParameters = L"/n,::{645FF040-5081-101B-9F08-00AA002F954E}";
+    sei.nShow = SW_SHOWNORMAL;
+    ShellExecuteExW(&sei);
+
+    // Watch briefly for the newly spawned Recycle Bin window and bring it straight to foreground
+    HWND targetBar = g_shell.hwndBar;
+    std::thread([targetBar]() {
+        for (int attempt = 0; attempt < 15; ++attempt) {
+            Sleep(80);
+            HWND rb = FindOpenRecycleBinWindow();
+            if (rb && IsWindow(rb)) {
+                if (targetBar && IsWindow(targetBar)) {
+                    PostMessageW(targetBar, WM_SHELLBAI_ACTIVATE_HWND, 0, reinterpret_cast<LPARAM>(rb));
+                }
+                break;
+            }
+        }
+    }).detach();
 }
 
 HICON ExtractStockIconHD(SHSTOCKICONID siid) {
@@ -2348,7 +2392,8 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDBLCLK: {
             if (g_shell.selectedDeskIdx >= 0 && static_cast<size_t>(g_shell.selectedDeskIdx) < g_shell.desktopItems.size()) {
                 const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.selectedDeskIdx)];
-                if (d.isDir) OpenExplorerAtPath(d.path);
+                if (d.isRecycleBin) OpenRecycleBinFolder();
+                else if (d.isDir) OpenExplorerAtPath(d.path);
                 else LaunchPath(d.path);
             }
             return 0;
@@ -2411,7 +2456,9 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_DESK_OPEN:
                     if (g_shell.selectedDeskIdx >= 0 && static_cast<size_t>(g_shell.selectedDeskIdx) < g_shell.desktopItems.size()) {
                         const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.selectedDeskIdx)];
-                        if (d.isDir) OpenExplorerAtPath(d.path); else LaunchPath(d.path);
+                        if (d.isRecycleBin) OpenRecycleBinFolder();
+                        else if (d.isDir) OpenExplorerAtPath(d.path);
+                        else LaunchPath(d.path);
                     }
                     return 0;
                 case IDM_DESK_PROPS:
@@ -2449,7 +2496,14 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 case IDM_DESK_EMPTY_RECYCLE:
-                    if (SUCCEEDED(SHEmptyRecycleBinW(hwnd, nullptr, 0))) LoadWallpaperAndDesktopIcons();
+                    if (SUCCEEDED(SHEmptyRecycleBinW(hwnd, nullptr, 0))) {
+                        PIDLIST_ABSOLUTE pidlRb = nullptr;
+                        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidlRb)) && pidlRb) {
+                            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, pidlRb, nullptr);
+                            ILFree(pidlRb);
+                        }
+                        RefreshRecycleBinIconOnly();
+                    }
                     return 0;
                 case IDM_DESK_TOGGLE_RECYCLE:
                     g_shell.showRecycleBin = !g_shell.showRecycleBin;
@@ -2498,7 +2552,9 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (ctrl && wp == 'V') { PasteIntoDesktopFolder(hwnd); return 0; }
             if (wp == VK_RETURN && g_shell.selectedDeskIdx >= 0 && static_cast<size_t>(g_shell.selectedDeskIdx) < g_shell.desktopItems.size()) {
                 const auto& d = g_shell.desktopItems[static_cast<size_t>(g_shell.selectedDeskIdx)];
-                if (d.isDir) OpenExplorerAtPath(d.path); else LaunchPath(d.path);
+                if (d.isRecycleBin) OpenRecycleBinFolder();
+                else if (d.isDir) OpenExplorerAtPath(d.path);
+                else LaunchPath(d.path);
                 return 0;
             }
             if (wp == VK_DELETE) { DeleteSelectedDesktopItems(hwnd, shift); return 0; }
