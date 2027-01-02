@@ -67,6 +67,7 @@ int FirstWeekdayRef(int y, int m) {
 }
 
 void TestVersionComparison() {
+    EXPECT_TRUE(IsNewerVer(L"2.1.1", L"2.1.0"));
     EXPECT_TRUE(IsNewerVer(L"2.1.0", L"2.0.3"));
     EXPECT_TRUE(IsNewerVer(L"2.0.3", L"2.0.2"));
     EXPECT_TRUE(IsNewerVer(L"v2.1.0", L"2.0.9"));
@@ -173,6 +174,8 @@ void TestWin32RuntimeSmoke() {
     HWND hTest = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShellBaiTestPopup", L"",
         WS_POPUP, 0, 0, 184, 124, nullptr, nullptr, wc.hInstance, nullptr);
     EXPECT_TRUE(hTest != nullptr && IsWindow(hTest));
+    // 6. Alt-Tab popup activation & GetLastActivePopup smoke check
+    EXPECT_TRUE(GetLastActivePopup(hTest) == hTest);
     if (hTest) DestroyWindow(hTest);
     UnregisterClassW(L"ShellBaiTestPopup", wc.hInstance);
 }
@@ -186,7 +189,7 @@ int main() {
     TestWin32RuntimeSmoke();
 
     if (g_failed == 0) {
-        std::printf("[PASS] All ShellBai v2.1.0 unit & Win32 smoke tests passed.\n");
+        std::printf("[PASS] All ShellBai v2.1.1 unit & Win32 smoke tests passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failed);

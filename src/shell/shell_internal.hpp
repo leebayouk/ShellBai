@@ -18,6 +18,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -46,6 +47,7 @@ constexpr UINT TIMER_VOL_OSD_ANIM_ID = 4;
 constexpr UINT TIMER_HOVER_CARD_HIDE_ID = 5;
 constexpr UINT TIMER_POPUP_ANIM_ID = 6;
 constexpr UINT TIMER_SHELL_DEBOUNCE_ID = 7;
+constexpr UINT TIMER_ALTTAB_WATCHDOG_ID = 8;
 constexpr UINT HOTKEY_SEARCH_ID = 101;
 constexpr UINT HOTKEY_START_ID = 103;
 constexpr UINT HOTKEY_CLIP_ID = 104;
@@ -437,8 +439,11 @@ struct ShellState {
     bool winComboUsed = false;
     bool altKeyDown = false;
     bool altTabActive = false;
+    std::atomic<bool> altTabPending{false};
+    HWND altTabPrevFg = nullptr;
     int altTabIdx = 0;
     std::vector<std::pair<HWND, std::wstring>> altTabItems;
+    std::vector<RECT> altTabTileRects;
     HDC altTabBufDC = nullptr;
     HBITMAP altTabBufBmp = nullptr;
     HGDIOBJ altTabBufOld = nullptr;
@@ -789,6 +794,7 @@ HICON GetFastIconForWindow(HWND hwnd);
 void PaintAltTabOverlay(HWND hwnd, HDC hdc);
 LRESULT CALLBACK AltTabOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void HandleAltTabStep(bool backwards);
+bool IsAltTabEligibleWindow(HWND h);
 void HandleAltTabCommit(bool cancel);
 void FreeVolOsdBackBuffer();
 void PaintVolOsd(HWND hwnd, HDC hdc);

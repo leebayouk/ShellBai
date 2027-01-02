@@ -348,6 +348,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (altHeld && !ctrlHeld && !g_shell.winKeyDown) {
                     bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (!g_shell.altTabPending.exchange(true) && !g_shell.altTabActive) {
+                        // Cancel bare-Alt menu-bar activation (SC_KEYMENU) on the previous app
+                        INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
+                        SendInput(1, &dummy, sizeof(dummy));
+                    }
                     PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_STEP, shiftHeld ? 1 : 0, 0);
                     return 1;
                 }
@@ -375,7 +380,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
             }
 
             if (kb->vkCode == VK_ESCAPE) {
-                if (g_shell.altTabActive && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+                if ((g_shell.altTabActive || g_shell.altTabPending.load()) && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+                    g_shell.altTabPending.store(false);
                     PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_CANCEL, 0, 0);
                     return 1;
                 }
@@ -433,7 +439,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
         } else if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
             if (isAltKey) {
                 g_shell.altKeyDown = false;
-                if (g_shell.altTabActive && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+                bool wasPending = g_shell.altTabPending.exchange(false);
+                if ((g_shell.altTabActive || wasPending) && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
                     PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_COMMIT, 0, 0);
                 }
             }

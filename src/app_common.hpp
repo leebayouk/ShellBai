@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"2.1.0"
+#define SHELLBAI_VERSION_W L"2.1.1"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
