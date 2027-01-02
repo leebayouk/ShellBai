@@ -162,6 +162,30 @@ void RebuildShellFonts() {
     }
 }
 
+void FreeShellThemeBrushes() {
+    auto freeObj = [](auto& obj) { if (obj) { DeleteObject(obj); obj = nullptr; } };
+    freeObj(g_shell.hPopupBg);
+    freeObj(g_shell.hPopupInput);
+    freeObj(g_shell.hBarBgBrush);
+    freeObj(g_shell.hRailBgBrush);
+    freeObj(g_shell.hHoverBrush);
+    freeObj(g_shell.hAccentBrush);
+    freeObj(g_shell.hBorderPen);
+    freeObj(g_shell.hAccentPen);
+}
+
+void RebuildShellThemeBrushes() {
+    FreeShellThemeBrushes();
+    g_shell.hPopupBg     = CreateSolidBrush(ShellPopupBgColor());
+    g_shell.hPopupInput  = CreateSolidBrush(ShellSurfaceColor());
+    g_shell.hBarBgBrush  = CreateSolidBrush(ShellBarBgColor());
+    g_shell.hRailBgBrush = CreateSolidBrush(ShellRailBgColor());
+    g_shell.hHoverBrush  = CreateSolidBrush(ShellHoverColor());
+    g_shell.hAccentBrush = CreateSolidBrush(ShellAccentColor());
+    g_shell.hBorderPen   = CreatePen(PS_SOLID, 1, ShellBorderColor());
+    g_shell.hAccentPen   = CreatePen(PS_SOLID, 1, ShellAccentColor());
+}
+
 std::wstring ToLower(const std::wstring& s) {
     std::wstring out = s;
     for (auto& c : out) c = static_cast<wchar_t>(std::towlower(c));
@@ -842,6 +866,7 @@ void ReloadShellConfig() {
     g_shell.deskGapX = std::clamp<int>(GetPrivateProfileIntW(L"Customize", L"DeskGapX", 12, g_shell.iniPath.c_str()), 4, 40);
     g_shell.deskGapY = std::clamp<int>(GetPrivateProfileIntW(L"Customize", L"DeskGapY", 12, g_shell.iniPath.c_str()), 4, 40);
     g_shell.fontSizePx = std::clamp<int>(GetPrivateProfileIntW(L"Customize", L"FontSizePx", 12, g_shell.iniPath.c_str()), 10, 16);
+    g_shell.ultraLiteMode = GetPrivateProfileIntW(L"Customize", L"UltraLiteMode", 0, g_shell.iniPath.c_str()) != 0;
 
     g_shell.taskbarHeight = ComputeTaskbarHeight();
     SyncClipListener();
@@ -876,6 +901,7 @@ void SaveShellCustomizationsToIni() {
     putInt(L"Customize", L"DeskGapX", g_shell.deskGapX);
     putInt(L"Customize", L"DeskGapY", g_shell.deskGapY);
     putInt(L"Customize", L"FontSizePx", g_shell.fontSizePx);
+    putInt(L"Customize", L"UltraLiteMode", g_shell.ultraLiteMode ? 1 : 0);
 }
 
 void ResetShellCustomizationsToDefaults() {
@@ -898,21 +924,19 @@ void ResetShellCustomizationsToDefaults() {
     g_shell.deskGapX = 12;
     g_shell.deskGapY = 12;
     g_shell.fontSizePx = 12;
+    g_shell.ultraLiteMode = false;
     SaveShellCustomizationsToIni();
     ApplyShellAppearanceLive(true);
 }
 
 void ApplyShellAppearanceLive(bool refreshDesktop) {
-    if (g_shell.hPopupBg) DeleteObject(g_shell.hPopupBg);
-    if (g_shell.hPopupInput) DeleteObject(g_shell.hPopupInput);
-    g_shell.hPopupBg = CreateSolidBrush(ShellPopupBgColor());
-    g_shell.hPopupInput = CreateSolidBrush(ShellSurfaceColor());
-
+    RebuildShellThemeBrushes();
     RebuildShellFonts();
     g_shell.taskbarHeight = ComputeTaskbarHeight();
     if (g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
         SetLayeredWindowAttributes(g_shell.hwndBar, 0, static_cast<BYTE>(std::clamp<int>(g_shell.taskbarAlpha, 165, 255)), LWA_ALPHA);
         RegisterTaskbarAppBar();
+        SyncTaskbarRefreshTimer();
         if (g_shell.showStatsPill) UpdateSystemStatsPill();
         RebuildTaskbarSlots(true);
     }
@@ -1663,14 +1687,12 @@ LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{}; GetClientRect(hwnd, &rc);
-        HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg);
-        HPEN pen = CreatePen(PS_SOLID, 1, ShellAccentColor());
-        HGDIOBJ op = SelectObject(hdc, pen), ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        if (g_shell.hPopupBg) FillRect(hdc, &rc, g_shell.hPopupBg);
+        HGDIOBJ op = g_shell.hAccentPen ? SelectObject(hdc, g_shell.hAccentPen) : nullptr;
+        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         Rectangle(hdc, 0, 0, rc.right, rc.bottom);
-        SelectObject(hdc, ob); SelectObject(hdc, op);
-        DeleteObject(pen);
+        SelectObject(hdc, ob);
+        if (op) SelectObject(hdc, op);
 
         SetBkMode(hdc, TRANSPARENT);
         if (!g_shell.toastTitle.empty()) {

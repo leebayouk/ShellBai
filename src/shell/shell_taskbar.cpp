@@ -245,8 +245,29 @@ void PasteClipToPreviousWindow(size_t index) {
     }
 }
 
+HICON EnsureShortcutIcon(AppShortcut& sc) {
+    if (sc.hIcon) return sc.hIcon;
+    SHFILEINFOW sfi{};
+    if (sc.isFolder) {
+        if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON)) {
+            sc.hIcon = sfi.hIcon;
+        }
+    } else if (!sc.path.empty()) {
+        if (SHGetFileInfoW(sc.path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) {
+            sc.hIcon = sfi.hIcon;
+        }
+    }
+    return sc.hIcon;
+}
+
+void ReleaseShortcutIconsOnly() {
+    for (auto& s : g_shell.shortcuts) {
+        if (s.hIcon) { DestroyIcon(s.hIcon); s.hIcon = nullptr; }
+    }
+}
+
 void ClearShortcuts() {
-    for (auto& s : g_shell.shortcuts) if (s.hIcon) DestroyIcon(s.hIcon);
+    ReleaseShortcutIconsOnly();
     g_shell.shortcuts.clear();
 }
 
@@ -260,9 +281,7 @@ void ScanFolderShortcuts(const fs::path& root, int maxDepth, const std::wstring&
             std::wstring fname = p.filename().wstring();
             if (fname.empty() || _wcsicmp(fname.c_str(), L"Startup") == 0) continue;
             if (parentFolder.empty()) {
-                SHFILEINFOW sfi{}; HICON ic = nullptr;
-                if (SHGetFileInfoW(p.c_str(), FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) ic = sfi.hIcon;
-                out.push_back(AppShortcut{fname, ToLower(fname), p.wstring(), L"", ic, true});
+                out.push_back(AppShortcut{fname, ToLower(fname), p.wstring(), L"", nullptr, true});
                 ScanFolderShortcuts(p, maxDepth - 1, fname, out);
             } else {
                 ScanFolderShortcuts(p, maxDepth - 1, parentFolder, out);
@@ -273,9 +292,7 @@ void ScanFolderShortcuts(const fs::path& root, int maxDepth, const std::wstring&
                 std::wstring stem = p.stem().wstring();
                 std::wstring stemLow = ToLower(stem);
                 if (!stem.empty() && stemLow.find(L"uninstall") == std::wstring::npos) {
-                    SHFILEINFOW sfi{}; HICON ic = nullptr;
-                    if (SHGetFileInfoW(p.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) ic = sfi.hIcon;
-                    out.push_back(AppShortcut{stem, stemLow, p.wstring(), parentFolder, ic, false});
+                    out.push_back(AppShortcut{stem, stemLow, p.wstring(), parentFolder, nullptr, false});
                 }
             }
         }
@@ -481,14 +498,45 @@ void UpdateTrayStrings(bool forceAll) {
     }
 }
 
+void SyncTaskbarRefreshTimer() {
+    if (!g_shell.hwndBar || !IsWindow(g_shell.hwndBar)) return;
+    UINT desired = g_shell.showStatsPill ? 1000 : 2000;
+    if (desired != g_shell.refreshIntervalMs) {
+        g_shell.refreshIntervalMs = desired;
+        SetTimer(g_shell.hwndBar, TIMER_REFRESH_ID, desired, nullptr);
+    }
+}
+
+void InvalidateTaskbarSlot(HWND hwnd, int slotIdx) {
+    if (!hwnd || slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_shell.slots.size()) return;
+    RECT r = g_shell.slots[static_cast<size_t>(slotIdx)].rc;
+    InflateRect(&r, 2, 0);
+    InvalidateRect(hwnd, &r, FALSE);
+}
+
 void UpdateTaskbarTooltips() {
     if (!g_shell.hwndTooltip || !g_shell.hwndBar) return;
+    bool changed = (g_shell.lastTooltipState.size() != g_shell.slots.size());
+    if (!changed) {
+        for (size_t i = 0; i < g_shell.slots.size(); ++i) {
+            const auto& pr = g_shell.lastTooltipState[i];
+            if (!EqualRect(&pr.first, &g_shell.slots[i].rc) || pr.second != g_shell.slots[i].label) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (!changed) return;
+
+    g_shell.lastTooltipState.clear();
+    g_shell.lastTooltipState.reserve(g_shell.slots.size());
     int count = static_cast<int>(SendMessageW(g_shell.hwndTooltip, TTM_GETTOOLCOUNT, 0, 0));
     for (int i = count - 1; i >= 0; --i) {
         TOOLINFOW ti{sizeof(ti)}; ti.hwnd = g_shell.hwndBar; ti.uId = static_cast<UINT_PTR>(i + 1);
         SendMessageW(g_shell.hwndTooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
     }
     for (size_t i = 0; i < g_shell.slots.size(); ++i) {
+        g_shell.lastTooltipState.emplace_back(g_shell.slots[i].rc, g_shell.slots[i].label);
         if (g_shell.slots[i].label.empty()) continue;
         TOOLINFOW ti{sizeof(ti)};
         ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_shell.hwndBar; ti.uId = static_cast<UINT_PTR>(i + 1);
@@ -498,6 +546,7 @@ void UpdateTaskbarTooltips() {
 }
 
 void RebuildTaskbarSlots(bool forceRebuild) {
+    g_shell.shellDirty = false;
     RECT rc{}; GetClientRect(g_shell.hwndBar, &rc);
     int w = rc.right;
     if (w <= 0) return;
@@ -797,14 +846,10 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
     }
     HDC memDC = g_shell.barBufDC;
 
-    HBRUSH bgBr = CreateSolidBrush(ShellBarBgColor());
-    FillRect(memDC, &rc, bgBr);
-    DeleteObject(bgBr);
-
-    HPEN topPen = CreatePen(PS_SOLID, 1, ShellBorderColor());
-    HGDIOBJ oldPen = SelectObject(memDC, topPen);
+    if (g_shell.hBarBgBrush) FillRect(memDC, &rc, g_shell.hBarBgBrush);
+    HGDIOBJ oldPen = g_shell.hBorderPen ? SelectObject(memDC, g_shell.hBorderPen) : nullptr;
     MoveToEx(memDC, 0, 0, nullptr); LineTo(memDC, w, 0);
-    SelectObject(memDC, oldPen); DeleteObject(topPen);
+    if (oldPen) SelectObject(memDC, oldPen);
 
     SetBkMode(memDC, TRANSPARENT);
 
@@ -1297,9 +1342,7 @@ void PaintAltTabOverlay(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_shell.altTabBufDC;
 
-    HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
 
     SetBkMode(mem, TRANSPARENT);
     {
@@ -1862,7 +1905,7 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
             g.DrawLine(&xPen, xcx - 3.0f, xcy - 3.0f, xcx + 3.0f, xcy + 3.0f);
             g.DrawLine(&xPen, xcx + 3.0f, xcy - 3.0f, xcx - 3.0f, xcy + 3.0f);
 
-            if (!item.hThumb && item.hIcon) {
+            if (!item.hThumb && item.hIcon && (item.thumbRc.bottom - item.thumbRc.top) >= 40) {
                 int tx = (item.thumbRc.left + item.thumbRc.right) / 2 - 16;
                 int ty = (item.thumbRc.top + item.thumbRc.bottom) / 2 - 16;
                 if (Gdiplus::Bitmap* crisp = GetCachedCrispIcon(item.hIcon, 32)) {
@@ -1953,7 +1996,8 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
     KillTimer(g_shell.hwndBar, TIMER_HOVER_CARD_HIDE_ID);
     UnregisterHoverThumbnails();
 
-    const int cardW = 184, cardH = 124, gap = 6, pad = 6;
+    const bool lite = g_shell.ultraLiteMode;
+    const int cardW = 184, cardH = lite ? 28 : 124, gap = 6, pad = 6;
     int count = static_cast<int>(validWins.size());
     int totalW = pad * 2 + count * cardW + (count - 1) * gap;
     int totalH = pad * 2 + cardH;
@@ -1996,9 +2040,9 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
         item.hIcon = s.hIcon ? s.hIcon : GetFastIconForWindow(target);
         item.cardRc = {cx, pad, cx + cardW, pad + cardH};
         item.closeRc = {cx + cardW - 22, pad + 2, cx + cardW - 2, pad + 22};
-        item.thumbRc = {cx + 4, pad + 26, cx + cardW - 4, pad + cardH - 4};
+        item.thumbRc = lite ? RECT{0, 0, 0, 0} : RECT{cx + 4, pad + 26, cx + cardW - 4, pad + cardH - 4};
 
-        if (dwmEnabled && !IsIconic(target)) {
+        if (!lite && dwmEnabled && !IsIconic(target)) {
             HTHUMBNAIL ht = nullptr;
             if (SUCCEEDED(DwmRegisterThumbnail(g_shell.hwndHoverCard, target, &ht)) && ht) {
                 SIZE srcSz{};
@@ -2046,6 +2090,12 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (cmd == APPCOMMAND_MEDIA_NEXTTRACK) { HandleMediaKeyAction(VK_MEDIA_NEXT_TRACK); return FALSE; }
             if (cmd == APPCOMMAND_MEDIA_PREVIOUSTRACK) { HandleMediaKeyAction(VK_MEDIA_PREV_TRACK); return FALSE; }
             if (cmd == APPCOMMAND_MEDIA_STOP) { HandleMediaKeyAction(VK_MEDIA_STOP); return FALSE; }
+        } else if (wp == HSHELL_WINDOWCREATED || wp == HSHELL_WINDOWDESTROYED ||
+                   wp == HSHELL_WINDOWACTIVATED || wp == HSHELL_RUDEAPPACTIVATED || wp == HSHELL_REDRAW) {
+            g_shell.shellDirty = true;
+            if (!g_shell.hiddenForFullscreen && !g_shell.barMouseDown) {
+                SetTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID, 90, nullptr);
+            }
         }
         return 0;
     }
@@ -2055,8 +2105,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AllowIpcMessages(hwnd);
             SetLayeredWindowAttributes(hwnd, 0, static_cast<BYTE>(std::clamp<int>(g_shell.taskbarAlpha, 165, 255)), LWA_ALPHA);
 
-            g_shell.hPopupBg = CreateSolidBrush(ShellPopupBgColor());
-            g_shell.hPopupInput = CreateSolidBrush(ShellSurfaceColor());
+            RebuildShellThemeBrushes();
             RebuildShellFonts();
 
             g_shell.hwndTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -2093,7 +2142,8 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RegisterRawInputDevices(&rid, 1, sizeof(rid));
 
             RegisterTaskbarAppBar();
-            SetTimer(hwnd, TIMER_REFRESH_ID, 1000, nullptr);
+            g_shell.refreshIntervalMs = 0;
+            SyncTaskbarRefreshTimer();
             UpdateTrayStrings();
             RebuildTaskbarSlots(true);
             return 0;
@@ -2289,8 +2339,10 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int found = -1;
             for (size_t i = 0; i < g_shell.slots.size(); ++i) if (PtInRect(&g_shell.slots[i].rc, pt)) { found = static_cast<int>(i); break; }
             if (found != g_shell.hoverIndex) {
+                int prevHover = g_shell.hoverIndex;
                 g_shell.hoverIndex = found;
-                InvalidateRect(hwnd, nullptr, FALSE);
+                InvalidateTaskbarSlot(hwnd, prevHover);
+                InvalidateTaskbarSlot(hwnd, found);
                 if (found >= 0 && static_cast<size_t>(found) < g_shell.slots.size() &&
                     g_shell.slots[static_cast<size_t>(found)].kind == BarSlotKind::AppIcon &&
                     g_shell.slots[static_cast<size_t>(found)].isRunning) {
@@ -2304,7 +2356,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSELEAVE:
-            if (!g_shell.barDragging && g_shell.hoverIndex != -1) { g_shell.hoverIndex = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (!g_shell.barDragging && g_shell.hoverIndex != -1) { int prev = g_shell.hoverIndex; g_shell.hoverIndex = -1; InvalidateTaskbarSlot(hwnd, prev); }
             if (g_shell.hwndHoverCard && IsWindowVisible(g_shell.hwndHoverCard)) {
                 SetTimer(hwnd, TIMER_HOVER_CARD_HIDE_ID, 240, nullptr);
             }
@@ -2459,6 +2511,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 {IDM_TOGGLE_OLED,       ShellMenuGlyph::Check,   L"True OLED Stealth", g_shell.oledTheme},
                 {IDM_TOGGLE_COMPACT,    ShellMenuGlyph::Check,   L"Compact Bar (38px)", g_shell.compactTaskbar},
                 {IDM_TOGGLE_STATS,      ShellMenuGlyph::Check,   L"CPU / RAM Pill", g_shell.showStatsPill},
+                {IDM_TOGGLE_ULTRALITE,  ShellMenuGlyph::Check,   L"Ultra-Lite Mode", g_shell.ultraLiteMode},
                 {0},
                 {IDM_BAR_EXPLORER,      ShellMenuGlyph::Folder,  L"ExplorerBai"},
                 {IDM_BAR_REFRESH,       ShellMenuGlyph::Refresh, L"Refresh Shell"},
@@ -2473,13 +2526,36 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == TIMER_VOL_OSD_ANIM_ID) { StepSmoothVolumeOsd(); }
             else if (wp == TIMER_HOVER_CARD_HIDE_ID) { HideTaskbarHoverCard(); }
             else if (wp == TIMER_POPUP_ANIM_ID) { StepPopupSlideFadeAnim(); }
+            else if (wp == TIMER_SHELL_DEBOUNCE_ID) {
+                KillTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID);
+                if (!g_shell.hiddenForFullscreen && !g_shell.barMouseDown) RebuildTaskbarSlots(false);
+            }
             else if (wp == TIMER_REFRESH_ID) {
                 UpdateFullscreenAutoHide();
                 // Strict Game Mode pause: zero background polling while a fullscreen game is active
                 if (!g_shell.hiddenForFullscreen) {
+                    std::wstring prevClock = g_shell.clockText;
+                    std::wstring prevStats = g_shell.statsText;
+                    int prevVol = g_shell.volPercent;
+                    bool prevMute = g_shell.volMuted;
+                    bool prevNet = g_shell.netOnline;
+
                     UpdateTrayStrings(false);
-                    if (!g_shell.barMouseDown) RebuildTaskbarSlots(false);
-                    RefreshRecycleBinIconOnly();
+                    bool trayChanged = (prevClock != g_shell.clockText) || (prevVol != g_shell.volPercent) ||
+                                       (prevMute != g_shell.volMuted) || (prevNet != g_shell.netOnline) ||
+                                       (g_shell.showStatsPill && prevStats != g_shell.statsText);
+                    bool periodicFallback = ((++g_shell.shellPollTick % 3) == 0);
+                    if (!g_shell.barMouseDown && (g_shell.shellDirty || trayChanged || periodicFallback)) {
+                        RebuildTaskbarSlots(false);
+                    }
+
+                    int stepSec = std::max<int>(1, static_cast<int>(g_shell.refreshIntervalMs / 1000));
+                    g_shell.rbPollTick += stepSec;
+                    if (g_shell.rbPollTick >= 10) {
+                        g_shell.rbPollTick = 0;
+                        RefreshRecycleBinIconOnly();
+                    }
+
                     bool anyOpen = (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup)) ||
                                    (g_shell.hwndVolPopup && IsWindowVisible(g_shell.hwndVolPopup)) ||
                                    (g_shell.hwndCalPopup && IsWindowVisible(g_shell.hwndCalPopup)) ||
@@ -2489,9 +2565,13 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (anyOpen) {
                         g_shell.idleTrimTicks = 0;
                         g_shell.idleTrimmed = false;
-                    } else if (!g_shell.idleTrimmed && ++g_shell.idleTrimTicks >= 45) {
-                        g_shell.idleTrimmed = true;
-                        TrimProcessWorkingSet();
+                    } else if (!g_shell.idleTrimmed) {
+                        g_shell.idleTrimTicks += stepSec;
+                        if (g_shell.idleTrimTicks >= 45) {
+                            g_shell.idleTrimmed = true;
+                            ReleaseShortcutIconsOnly();
+                            TrimProcessWorkingSet();
+                        }
                     }
                 }
             }
@@ -2651,6 +2731,12 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SaveShellCustomizationsToIni();
                     ApplyShellAppearanceLive(false);
                     return 0;
+                case IDM_TOGGLE_ULTRALITE:
+                    g_shell.ultraLiteMode = !g_shell.ultraLiteMode;
+                    if (g_shell.ultraLiteMode) g_shell.showStatsPill = false;
+                    SaveShellCustomizationsToIni();
+                    ApplyShellAppearanceLive(false);
+                    return 0;
                 case IDM_NET_NCPA: LaunchControlApplet(L"ncpa.cpl"); return 0;
                 case IDM_NET_SETTINGS: LaunchControlApplet(L"inetcpl.cpl"); return 0;
                 case IDM_VOL_MUTE_TOGGLE: {
@@ -2688,6 +2774,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, TIMER_VOL_OSD_ANIM_ID);
             KillTimer(hwnd, TIMER_HOVER_CARD_HIDE_ID);
             KillTimer(hwnd, TIMER_POPUP_ANIM_ID);
+            KillTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID);
             g_shell.animActive = false;
             UnregisterHoverThumbnails();
             g_shell.volOsdAnimActive = false;
@@ -2767,10 +2854,10 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_shell.windowAumidCache.clear();
             g_shell.runningWinOrder.clear();
             g_shell.lastStateKey.clear();
+            g_shell.lastTooltipState.clear();
 
             FreeShellFonts();
-            if (g_shell.hPopupBg) { DeleteObject(g_shell.hPopupBg); g_shell.hPopupBg = nullptr; }
-            if (g_shell.hPopupInput) { DeleteObject(g_shell.hPopupInput); g_shell.hPopupInput = nullptr; }
+            FreeShellThemeBrushes();
             ReleaseCachedAudioEndpoint();
             SetShellEcoMode(false);
             g_shell.hwndBar = nullptr;
@@ -2813,20 +2900,19 @@ void OpenShellTaskbar() {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     static bool registered = false;
     if (!registered) {
-        HBRUSH darkBg = CreateSolidBrush(RGB(22, 26, 34));
-        auto regClass = [&](const wchar_t* name, WNDPROC proc, HBRUSH bg, UINT style = 0) {
+        auto regClass = [&](const wchar_t* name, WNDPROC proc, UINT style = 0) {
             WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = style; wc.lpfnWndProc = proc; wc.hInstance = hInst;
             wc.hIcon = LoadAppIcon(false); wc.hIconSm = LoadAppIcon(true);
-            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = bg; wc.lpszClassName = name;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = nullptr; wc.lpszClassName = name;
             RegisterClassExW(&wc);
         };
-        regClass(L"ShellBaiDesktopHost", DesktopHostProc, nullptr, CS_DBLCLKS);
-        regClass(L"ShellBaiTaskbar", TaskbarWndProc, nullptr, CS_DBLCLKS);
-        regClass(L"ShellBaiStartPopup", StartPopupProc, darkBg);
-        regClass(L"ShellBaiSearchPopup", SearchPopupProc, darkBg);
-        regClass(L"ShellBaiClipPopup", ClipPopupProc, darkBg);
-        regClass(L"ShellBaiVolPopup", VolPopupProc, darkBg);
-        regClass(L"ShellBaiCalPopup", CalPopupProc, darkBg);
+        regClass(L"ShellBaiDesktopHost", DesktopHostProc, CS_DBLCLKS);
+        regClass(L"ShellBaiTaskbar", TaskbarWndProc, CS_DBLCLKS);
+        regClass(L"ShellBaiStartPopup", StartPopupProc);
+        regClass(L"ShellBaiSearchPopup", SearchPopupProc);
+        regClass(L"ShellBaiClipPopup", ClipPopupProc);
+        regClass(L"ShellBaiVolPopup", VolPopupProc);
+        regClass(L"ShellBaiCalPopup", CalPopupProc);
         registered = true;
     }
 

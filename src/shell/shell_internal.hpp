@@ -45,6 +45,7 @@ constexpr UINT TIMER_TOAST_HIDE_ID = 3;
 constexpr UINT TIMER_VOL_OSD_ANIM_ID = 4;
 constexpr UINT TIMER_HOVER_CARD_HIDE_ID = 5;
 constexpr UINT TIMER_POPUP_ANIM_ID = 6;
+constexpr UINT TIMER_SHELL_DEBOUNCE_ID = 7;
 constexpr UINT HOTKEY_SEARCH_ID = 101;
 constexpr UINT HOTKEY_START_ID = 103;
 constexpr UINT HOTKEY_CLIP_ID = 104;
@@ -119,6 +120,7 @@ enum ShellControlId : int {
     IDM_TOGGLE_OLED,
     IDM_TOGGLE_COMPACT,
     IDM_TOGGLE_STATS,
+    IDM_TOGGLE_ULTRALITE,
     IDM_BAR_CUSTOMIZE,
     IDM_START_RUN = 6150,
     IDM_START_CMD = 6151,
@@ -385,6 +387,12 @@ struct ShellState {
     HFONT hSmallFont = nullptr;
     HBRUSH hPopupBg = nullptr;
     HBRUSH hPopupInput = nullptr;
+    HBRUSH hBarBgBrush = nullptr;
+    HBRUSH hRailBgBrush = nullptr;
+    HBRUSH hHoverBrush = nullptr;
+    HBRUSH hAccentBrush = nullptr;
+    HPEN hBorderPen = nullptr;
+    HPEN hAccentPen = nullptr;
     HHOOK hKbHook = nullptr;
     HWINEVENTHOOK hFgHook = nullptr;
     HMODULE hHidDll = nullptr;
@@ -468,6 +476,10 @@ struct ShellState {
     int trayPollTick = 0;
     int idleTrimTicks = 0;
     bool idleTrimmed = false;
+    bool shellDirty = true;
+    int shellPollTick = 0;
+    UINT refreshIntervalMs = 2000;
+    std::vector<std::pair<RECT, std::wstring>> lastTooltipState;
     std::wstring toastTitle;
     std::wstring toastText;
     int startHoverRail = -1;
@@ -518,6 +530,7 @@ struct ShellState {
     bool oledTheme = false;
     bool compactTaskbar = false;
     bool showStatsPill = false;
+    bool ultraLiteMode = false;
     int taskbarHeight = 44;
     int themePreset = 0;            // 0=Slate, 1=OLED, 2=Midnight, 3=Graphite, 4=Nord
     COLORREF accentColor = RGB(0, 198, 248);
@@ -633,6 +646,12 @@ Gdiplus::Color GdipAccent(BYTE alpha = 255);
 void GetDesktopCellMetrics(int& outCellW, int& outCellH, int& outIconPx);
 void FreeShellFonts();
 void RebuildShellFonts();
+void FreeShellThemeBrushes();
+void RebuildShellThemeBrushes();
+HICON EnsureShortcutIcon(AppShortcut& sc);
+void ReleaseShortcutIconsOnly();
+void SyncTaskbarRefreshTimer();
+void InvalidateTaskbarSlot(HWND hwnd, int slotIdx);
 void SaveShellCustomizationsToIni();
 void ResetShellCustomizationsToDefaults();
 void ApplyShellAppearanceLive(bool refreshDesktop = true);

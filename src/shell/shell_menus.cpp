@@ -362,6 +362,17 @@ void ShowShellDarkMenu(HWND targetWnd, POINT screenPt, std::vector<ShellMenuItem
 
 void StartPopupSlideFadeAnim(HWND popup, int x, int targetY, int w, int h) {
     if (!popup || !g_shell.hwndBar) return;
+    if (g_shell.ultraLiteMode) {
+        g_shell.animActive = false;
+        g_shell.animPopupHwnd = nullptr;
+        KillTimer(g_shell.hwndBar, TIMER_POPUP_ANIM_ID);
+        LONG_PTR ex = GetWindowLongPtrW(popup, GWL_EXSTYLE);
+        if (ex & WS_EX_LAYERED) SetLayeredWindowAttributes(popup, 0, 255, LWA_ALPHA);
+        SetWindowPos(popup, HWND_TOPMOST, std::max<int>(0, x), std::max<int>(0, targetY), w, h, SWP_SHOWWINDOW);
+        InvalidateRect(popup, nullptr, FALSE);
+        UpdateWindow(popup);
+        return;
+    }
     LONG_PTR ex = GetWindowLongPtrW(popup, GWL_EXSTYLE);
     if ((ex & WS_EX_LAYERED) == 0) {
         SetWindowLongPtrW(popup, GWL_EXSTYLE, ex | WS_EX_LAYERED);
@@ -573,14 +584,9 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_shell.startBufDC;
 
-    HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
-
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
     RECT railRc{0, 0, 48, h};
-    HBRUSH railBr = CreateSolidBrush(ShellRailBgColor());
-    FillRect(mem, &railRc, railBr);
-    DeleteObject(railBr);
+    if (g_shell.hRailBgBrush) FillRect(mem, &railRc, g_shell.hRailBgBrush);
 
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_shell.hSmallFont);
@@ -699,7 +705,7 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
 
             int indent = row.indented ? 18 : 0;
             HICON ic = (row.shortcutIdx >= 0 && static_cast<size_t>(row.shortcutIdx) < g_shell.shortcuts.size())
-                       ? g_shell.shortcuts[static_cast<size_t>(row.shortcutIdx)].hIcon : nullptr;
+                       ? EnsureShortcutIcon(g_shell.shortcuts[static_cast<size_t>(row.shortcutIdx)]) : nullptr;
             if (ic) DrawIconEx(mem, rowRc.left + 8 + indent, rowRc.top + 6, ic, 16, 16, 0, nullptr, DI_NORMAL);
 
             SelectObject(mem, g_shell.hFont);
@@ -745,10 +751,10 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
         }
     }
 
-    HPEN border = CreatePen(PS_SOLID, 1, ShellBorderColor());
-    HGDIOBJ op = SelectObject(mem, border), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    HGDIOBJ op = g_shell.hBorderPen ? SelectObject(mem, g_shell.hBorderPen) : nullptr;
+    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
     Rectangle(mem, 0, 0, w, h);
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(border);
+    SelectObject(mem, ob); if (op) SelectObject(mem, op);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 }
@@ -972,6 +978,11 @@ LRESULT CALLBACK SearchPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowTheme(g_shell.searchList, L"DarkMode_Explorer", nullptr);
             return 0;
         }
+        case WM_ERASEBKGND: {
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            if (g_shell.hPopupBg) FillRect(reinterpret_cast<HDC>(wp), &rc, g_shell.hPopupBg);
+            return 1;
+        }
         case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: case WM_CTLCOLORSTATIC: return HandleDarkCtlColor(msg, wp);
         case WM_COMMAND: {
             int id = LOWORD(wp);
@@ -1003,6 +1014,11 @@ LRESULT CALLBACK ClipPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND bClr = CreateWindowExW(0, L"BUTTON", L"Clear Unpinned", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 236, 278, 114, 26, hwnd, ToMenuId(ID_CLIP_CLEAR), hInst, nullptr);
             for (HWND c : {lbl, g_shell.clipList, bCopy, bPin, bClr}) { SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_shell.hFont), TRUE); SetWindowTheme(c, L"DarkMode_Explorer", nullptr); }
             return 0;
+        }
+        case WM_ERASEBKGND: {
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            if (g_shell.hPopupBg) FillRect(reinterpret_cast<HDC>(wp), &rc, g_shell.hPopupBg);
+            return 1;
         }
         case WM_CTLCOLORLISTBOX: case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: return HandleDarkCtlColor(msg, wp);
         case WM_COMMAND: {
@@ -2144,12 +2160,13 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
         bool hov = (cell == g_shell.calHoverCell);
 
         if (isToday || hov) {
-            HBRUSH cb = CreateSolidBrush(isToday ? ShellAccentColor() : ShellHoverColor());
-            HPEN cp = CreatePen(PS_SOLID, 1, isToday ? ShellAccentColor() : ShellBorderColor());
-            HGDIOBJ ob = SelectObject(mem, cb), op = SelectObject(mem, cp);
-            RoundRect(mem, cr.left, cr.top, cr.right, cr.bottom, 7, 7);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(cb); DeleteObject(cp);
+            HBRUSH cb = isToday ? g_shell.hAccentBrush : g_shell.hHoverBrush;
+            HPEN cp = isToday ? g_shell.hAccentPen : g_shell.hBorderPen;
+            if (cb && cp) {
+                HGDIOBJ ob = SelectObject(mem, cb), op = SelectObject(mem, cp);
+                RoundRect(mem, cr.left, cr.top, cr.right, cr.bottom, 7, 7);
+                SelectObject(mem, ob); SelectObject(mem, op);
+            }
         }
 
         SelectObject(mem, isToday ? g_shell.hBoldFont : g_shell.hSmallFont);

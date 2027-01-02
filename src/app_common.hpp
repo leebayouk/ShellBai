@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"2.0.3"
+#define SHELLBAI_VERSION_W L"2.1.0"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -40,13 +40,13 @@ inline HMENU ToMenuId(int id) {
 
 inline HICON LoadAppIcon(bool smallIcon = false) {
     int sz = smallIcon ? GetSystemMetrics(SM_CXSMICON) : GetSystemMetrics(SM_CXICON);
-    HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR));
+    HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR | LR_SHARED));
     return h ? h : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 inline HICON LoadExplorerIcon(bool smallIcon = false) {
     int sz = smallIcon ? GetSystemMetrics(SM_CXSMICON) : GetSystemMetrics(SM_CXICON);
-    HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_EXPLORER_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR));
+    HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_EXPLORER_ICON), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR | LR_SHARED));
     return h ? h : LoadAppIcon(smallIcon);
 }
 
@@ -150,7 +150,17 @@ inline int ScaleDpi(int px, HWND hwnd = nullptr) {
     return MulDiv(px, static_cast<int>(dpi), 96);
 }
 
+inline void OptimizeProcessHeap() {
+#ifdef HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION hori{};
+    hori.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION;
+    hori.Flags = 0;
+    HeapSetInformation(GetProcessHeap(), HeapOptimizeResources, &hori, sizeof(hori));
+#endif
+}
+
 inline void TrimProcessWorkingSet() {
+    OptimizeProcessHeap();
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 

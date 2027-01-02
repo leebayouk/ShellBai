@@ -14,6 +14,7 @@ void RequestQuitIfNoWindows() {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
+    HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
     InitWin32DarkMode();
     InitShellFileIcons();
     { std::wstring oldExe = GetExePath() + L".old"; DeleteFileW(oldExe.c_str()); }

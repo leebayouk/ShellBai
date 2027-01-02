@@ -67,6 +67,7 @@ int FirstWeekdayRef(int y, int m) {
 }
 
 void TestVersionComparison() {
+    EXPECT_TRUE(IsNewerVer(L"2.1.0", L"2.0.3"));
     EXPECT_TRUE(IsNewerVer(L"2.0.3", L"2.0.2"));
     EXPECT_TRUE(IsNewerVer(L"v2.1.0", L"2.0.9"));
     EXPECT_TRUE(IsNewerVer(L"3.0.0", L"2.9.9"));
@@ -106,6 +107,9 @@ void TestDpiAndIniRoundTrip() {
     EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"TaskbarIconSize", 26, testIni.c_str()) == 28);
     EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"FontSizePx", 12, testIni.c_str()) == 13);
 
+    EXPECT_TRUE(WritePrivateProfileStringW(L"Customize", L"UltraLiteMode", L"1", testIni.c_str()) != FALSE);
+    EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"UltraLiteMode", 0, testIni.c_str()) == 1);
+
     DeleteFileW(testIni.c_str());
 }
 
@@ -123,10 +127,16 @@ void TestWin32RuntimeSmoke() {
     DWORD routeRes = GetBestRoute(0x08080808UL, 0, &route);
     EXPECT_TRUE(routeRes == NO_ERROR || routeRes == ERROR_NETWORK_UNREACHABLE || routeRes == ERROR_HOST_UNREACHABLE);
 
-    // 3. EcoQoS & working-set trim safety check
+    // 3. Heap optimization, EcoQoS & working-set trim safety check
+    OptimizeProcessHeap();
     SetShellEcoMode(true);
     SetShellEcoMode(false);
     TrimProcessWorkingSet();
+
+    // 3b. Shared icon handle reuse check (LR_SHARED fallback returns consistent handle)
+    HICON icA = LoadAppIcon(true);
+    HICON icB = LoadAppIcon(true);
+    EXPECT_TRUE(icA != nullptr && icA == icB);
 
     // 4. Shared GDI+ & compatible back-buffer lifecycle
     ULONG_PTR token = 0;
@@ -176,7 +186,7 @@ int main() {
     TestWin32RuntimeSmoke();
 
     if (g_failed == 0) {
-        std::printf("[PASS] All ShellBai v2.0.3 unit & Win32 smoke tests passed.\n");
+        std::printf("[PASS] All ShellBai v2.1.0 unit & Win32 smoke tests passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failed);

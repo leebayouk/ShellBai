@@ -335,7 +335,12 @@ void ResetThumbCache() {
 }
 
 int EnsureThumbIconForEntry(const FileEntry& e) {
-    if (!g_exp.thumbView || !g_exp.hThumbImageList) return 0;
+    if (!g_exp.thumbView) return 0;
+    if (!g_exp.hThumbImageList) {
+        g_exp.hThumbImageList = ImageList_Create(96, 96, ILC_COLOR32 | ILC_MASK, 16, 32);
+        if (!g_exp.hThumbImageList) return 0;
+        if (g_exp.hwndList) ListView_SetImageList(g_exp.hwndList, g_exp.hThumbImageList, LVSIL_NORMAL);
+    }
     std::wstring key = ToLower(e.name);
     auto it = g_exp.thumbIndexMap.find(key);
     if (it != g_exp.thumbIndexMap.end()) return it->second;
@@ -3002,7 +3007,12 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DROPFILES: { HDROP hDrop = reinterpret_cast<HDROP>(wp); ExecuteDropIntoCurrentFolder(hDrop, false); DragFinish(hDrop); return 0; }
         case WM_SIZE:
-            if (wp == SIZE_MINIMIZED) { FreeExplorerChromeBuffer(); TrimProcessWorkingSet(); return 0; }
+            if (wp == SIZE_MINIMIZED) {
+                FreeExplorerChromeBuffer();
+                if (g_exp.hThumbImageList) { ImageList_Destroy(g_exp.hThumbImageList); g_exp.hThumbImageList = nullptr; g_exp.thumbIndexMap.clear(); }
+                TrimProcessWorkingSet();
+                return 0;
+            }
             LayoutControls(LOWORD(lp), HIWORD(lp)); InvalidateRect(hwnd, nullptr, FALSE); return 0;
 
         case WM_SETCURSOR:

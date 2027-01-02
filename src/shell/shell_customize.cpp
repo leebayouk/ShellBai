@@ -9,7 +9,7 @@ constexpr int CUST_H = 540;
 
 enum class CustHitKind {
     None, ThemePreset, AccentSwatch, CustomAccent, CustomBg, ResetBg,
-    StepMinus, StepPlus, ToggleCentered, ToggleStats, ResetAll, CloseBtn
+    StepMinus, StepPlus, ToggleCentered, ToggleStats, ToggleUltraLite, ResetAll, CloseBtn
 };
 
 enum class CustStepperId {
@@ -163,9 +163,10 @@ void RebuildCustomizeHits() {
         g_cust.hits.push_back({CustHitKind::StepPlus,  0, r.id, {bx + 186, r.y, bx + 210, r.y + 22}});
     }
 
-    // Quick taskbar toggles (y = 318..342)
-    g_cust.hits.push_back({CustHitKind::ToggleCentered, 0, CustStepperId::TbIconSize, {18,  318, 228, 342}});
-    g_cust.hits.push_back({CustHitKind::ToggleStats,    0, CustStepperId::TbIconSize, {244, 318, 454, 342}});
+    // 3 compact quick toggles (y = 318..342)
+    g_cust.hits.push_back({CustHitKind::ToggleCentered,  0, CustStepperId::TbIconSize, {18,  318, 158, 342}});
+    g_cust.hits.push_back({CustHitKind::ToggleStats,     0, CustStepperId::TbIconSize, {166, 318, 306, 342}});
+    g_cust.hits.push_back({CustHitKind::ToggleUltraLite, 0, CustStepperId::TbIconSize, {314, 318, 454, 342}});
 
     // Footer buttons (y = 486..518)
     g_cust.hits.push_back({CustHitKind::ResetAll, 0, CustStepperId::TbIconSize, {18,  486, 152, 518}});
@@ -284,10 +285,13 @@ void PaintCustomizeWindow(HWND hwnd, HDC hdc) {
                     drawPillBtn(hit.rc, L"+", false, hov);
                     break;
                 case CustHitKind::ToggleCentered:
-                    drawPillBtn(hit.rc, g_shell.centeredTaskbar ? L"Centered Icons: ON" : L"Centered Icons: OFF", g_shell.centeredTaskbar, hov);
+                    drawPillBtn(hit.rc, g_shell.centeredTaskbar ? L"Centered: ON" : L"Centered: OFF", g_shell.centeredTaskbar, hov);
                     break;
                 case CustHitKind::ToggleStats:
-                    drawPillBtn(hit.rc, g_shell.showStatsPill ? L"CPU/RAM Pill: ON" : L"CPU/RAM Pill: OFF", g_shell.showStatsPill, hov);
+                    drawPillBtn(hit.rc, g_shell.showStatsPill ? L"Stats Pill: ON" : L"Stats Pill: OFF", g_shell.showStatsPill, hov);
+                    break;
+                case CustHitKind::ToggleUltraLite:
+                    drawPillBtn(hit.rc, g_shell.ultraLiteMode ? L"Ultra-Lite: ON" : L"Ultra-Lite: OFF", g_shell.ultraLiteMode, hov);
                     break;
                 case CustHitKind::ResetAll:
                     drawPillBtn(hit.rc, L"Reset Defaults", false, hov);
@@ -357,14 +361,16 @@ LRESULT CALLBACK CustomizeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (PtInRect(&g_cust.hits[i].rc, pt)) { nh = static_cast<int>(i); break; }
             }
             if (nh != g_cust.hoverHit) {
+                int prev = g_cust.hoverHit;
                 g_cust.hoverHit = nh;
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (prev >= 0 && static_cast<size_t>(prev) < g_cust.hits.size()) InvalidateRect(hwnd, &g_cust.hits[static_cast<size_t>(prev)].rc, FALSE);
+                if (nh >= 0 && static_cast<size_t>(nh) < g_cust.hits.size()) InvalidateRect(hwnd, &g_cust.hits[static_cast<size_t>(nh)].rc, FALSE);
             }
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tme);
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (g_cust.hoverHit != -1) { g_cust.hoverHit = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (g_cust.hoverHit != -1) { int prev = g_cust.hoverHit; g_cust.hoverHit = -1; if (static_cast<size_t>(prev) < g_cust.hits.size()) InvalidateRect(hwnd, &g_cust.hits[static_cast<size_t>(prev)].rc, FALSE); }
             return 0;
         case WM_LBUTTONUP: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -419,6 +425,11 @@ LRESULT CALLBACK CustomizeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         break;
                     case CustHitKind::ToggleStats:
                         g_shell.showStatsPill = !g_shell.showStatsPill;
+                        changed = true;
+                        break;
+                    case CustHitKind::ToggleUltraLite:
+                        g_shell.ultraLiteMode = !g_shell.ultraLiteMode;
+                        if (g_shell.ultraLiteMode) g_shell.showStatsPill = false;
                         changed = true;
                         break;
                     case CustHitKind::ResetAll:

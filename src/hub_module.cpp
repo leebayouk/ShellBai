@@ -746,41 +746,52 @@ void WriteEmergencyDesktopScript() {
         << "pause\n";
 }
 
-uint64_t MeasureProcessGroupBytes(const std::vector<const wchar_t*>& names) {
-    uint64_t total = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            bool match = false;
-            for (const wchar_t* n : names) if (_wcsicmp(pe.szExeFile, n) == 0) { match = true; break; }
-            if (match) {
-                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
-                if (hProc) {
-                    PROCESS_MEMORY_COUNTERS pmc{};
-                    if (GetProcessMemoryInfo(hProc, &pmc, sizeof(pmc))) total += pmc.WorkingSetSize;
-                    CloseHandle(hProc);
-                }
-            }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return total;
-}
-
 void UpdateRamComparison() {
-    static const std::vector<const wchar_t*> stockNames = {
+    static const wchar_t* const kStockNames[] = {
         L"explorer.exe", L"SearchHost.exe", L"SearchApp.exe",
         L"StartMenuExperienceHost.exe", L"ShellExperienceHost.exe",
         L"TextInputHost.exe", L"SearchIndexer.exe"
     };
-    static const std::vector<const wchar_t*> suiteNames = {L"ShellBai.exe"};
-    static const std::vector<const wchar_t*> svcNames = {L"svchost.exe"};
-    g_hub.stockMB = static_cast<double>(MeasureProcessGroupBytes(stockNames)) / (1024.0 * 1024.0);
-    g_hub.suiteMB = static_cast<double>(MeasureProcessGroupBytes(suiteNames)) / (1024.0 * 1024.0);
-    g_hub.svchostMB = static_cast<double>(MeasureProcessGroupBytes(svcNames)) / (1024.0 * 1024.0);
-    if (g_hub.hwnd) InvalidateRect(g_hub.hwnd, nullptr, FALSE);
+    uint64_t stockBytes = 0, suiteBytes = 0, svcBytes = 0;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                int bucket = 0; // 1=stock, 2=suite, 3=svchost
+                if (_wcsicmp(pe.szExeFile, L"ShellBai.exe") == 0) bucket = 2;
+                else if (_wcsicmp(pe.szExeFile, L"svchost.exe") == 0) bucket = 3;
+                else {
+                    for (const wchar_t* n : kStockNames) {
+                        if (_wcsicmp(pe.szExeFile, n) == 0) { bucket = 1; break; }
+                    }
+                }
+                if (bucket != 0) {
+                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+                    if (hProc) {
+                        PROCESS_MEMORY_COUNTERS pmc{};
+                        if (GetProcessMemoryInfo(hProc, &pmc, sizeof(pmc))) {
+                            if (bucket == 1) stockBytes += pmc.WorkingSetSize;
+                            else if (bucket == 2) suiteBytes += pmc.WorkingSetSize;
+                            else svcBytes += pmc.WorkingSetSize;
+                        }
+                        CloseHandle(hProc);
+                    }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    constexpr double kToMB = 1.0 / (1024.0 * 1024.0);
+    g_hub.stockMB = static_cast<double>(stockBytes) * kToMB;
+    g_hub.suiteMB = static_cast<double>(suiteBytes) * kToMB;
+    g_hub.svchostMB = static_cast<double>(svcBytes) * kToMB;
+    if (g_hub.hwnd) {
+        RECT ramCard{16, 522, 386, 632};
+        InvalidateRect(g_hub.hwnd, &ramCard, FALSE);
+    }
 }
 
 bool IsFullShellActuallyActive() {
