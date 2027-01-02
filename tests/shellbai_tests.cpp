@@ -68,6 +68,7 @@ int FirstWeekdayRef(int y, int m) {
 }
 
 void TestVersionComparison() {
+    EXPECT_TRUE(IsNewerVer(L"2.3.1", L"2.3.0"));
     EXPECT_TRUE(IsNewerVer(L"2.3.0", L"2.2.0"));
     EXPECT_TRUE(IsNewerVer(L"2.2.0", L"2.1.3"));
     EXPECT_TRUE(IsNewerVer(L"2.1.3", L"2.1.2"));
@@ -206,7 +207,7 @@ int main() {
     TestWin32RuntimeSmoke();
 
     if (g_failed == 0) {
-        std::printf("[PASS] All ShellBai v2.3.0 unit & Win32 smoke tests passed.\n");
+        std::printf("[PASS] All ShellBai v2.3.1 unit & Win32 smoke tests passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failed);

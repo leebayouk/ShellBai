@@ -167,6 +167,7 @@ void CreateTrayReceiverIfStockAbsent(HINSTANCE hInst) {
     if (g_shell.hwndTrayHost) {
         AllowIpcMessages(g_shell.hwndTrayHost);
         CreateWindowExW(0, L"TrayNotifyWnd", L"", WS_CHILD, 0, 0, 0, 0, g_shell.hwndTrayHost, nullptr, hInst, nullptr);
+        SyncHookAtomics();
         UINT msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         PostMessageW(HWND_BROADCAST, msgTaskbarCreated, 0, 0);
     }
@@ -1318,6 +1319,21 @@ void UpdateFullscreenAutoHide() {
     }
 }
 
+void RecordMruForegroundWindow(HWND fg) {
+    if (!fg || !IsWindow(fg)) return;
+    HWND root = GetAncestor(fg, GA_ROOTOWNER);
+    if (root && IsWindow(root)) fg = root;
+    if (!IsAltTabEligibleWindow(fg)) return;
+
+    auto it = std::find(g_shell.mruWindows.begin(), g_shell.mruWindows.end(), fg);
+    if (it != g_shell.mruWindows.end()) {
+        if (it == g_shell.mruWindows.begin()) return;
+        g_shell.mruWindows.erase(it);
+    }
+    g_shell.mruWindows.insert(g_shell.mruWindows.begin(), fg);
+    if (g_shell.mruWindows.size() > 16) g_shell.mruWindows.resize(16);
+}
+
 void ActivateWindowCleanly(HWND target) {
     if (!target || !IsWindow(target)) return;
 
@@ -1328,7 +1344,7 @@ void ActivateWindowCleanly(HWND target) {
         focusTarget = lastPopup;
     }
 
-    // Un-minimize reliably before requesting foreground focus (preserves maximized & fullscreen state)
+    // 100% asynchronous restore: preserves maximized & fullscreen state without blocking on busy apps
     if (IsIconic(target)) {
         WINDOWPLACEMENT wp{sizeof(wp)};
         bool wasMax = false;
@@ -1342,59 +1358,55 @@ void ActivateWindowCleanly(HWND target) {
             }
         }
         ShowWindowAsync(target, wasMax ? SW_SHOWMAXIMIZED : SW_RESTORE);
-        if (IsIconic(target) && !IsHungAppWindow(target)) {
-            DWORD_PTR res = 0;
-            SendMessageTimeoutW(target, WM_SYSCOMMAND, SC_RESTORE, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 120, &res);
-        }
     } else if (!IsWindowVisible(target)) {
         ShowWindowAsync(target, IsZoomed(target) ? SW_SHOWMAXIMIZED : SW_SHOW);
     }
 
     DWORD targetPid = 0;
-    DWORD targetTid = GetWindowThreadProcessId(focusTarget, &targetPid);
-    DWORD curTid = GetCurrentThreadId();
+    GetWindowThreadProcessId(focusTarget, &targetPid);
     if (targetPid) AllowSetForegroundWindow(targetPid);
     AllowSetForegroundWindow(ASFW_ANY);
 
-    // Stage 1: Direct kernel foreground handoff (succeeds immediately when ShellBai owns foreground)
+    // Stage 1: Direct non-blocking foreground handoff
     SetWindowPos(focusTarget, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
     SetForegroundWindow(focusTarget);
 
-    // Stage 2: Hung-safe AttachThreadInput fallback if foreground lock resisted
+    // Stage 2: Non-blocking Win32 input-event foreground unlock (works cleanly from PowerShell/conhost)
     HWND curFg = GetForegroundWindow();
     if (curFg != focusTarget && curFg != target) {
-        DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
-        bool fgSafe = (curFg && fgTid && fgTid != curTid && !IsHungAppWindow(curFg));
-        bool tgtSafe = (targetTid && targetTid != curTid && !IsHungAppWindow(focusTarget));
-        bool attFg = fgSafe ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
-        bool attTgt = tgtSafe ? (AttachThreadInput(curTid, targetTid, TRUE) != FALSE) : false;
-
-        BringWindowToTop(focusTarget);
+        if ((GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+            INPUT unlock[2]{};
+            unlock[0].type = INPUT_KEYBOARD; unlock[0].ki.wVk = VK_MENU; unlock[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+            unlock[1].type = INPUT_KEYBOARD; unlock[1].ki.wVk = VK_MENU; unlock[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+            SendInput(2, unlock, sizeof(INPUT));
+        } else {
+            SendDummyKeyUpCancelMenu();
+        }
         SetForegroundWindow(focusTarget);
-
-        if (attTgt) AttachThreadInput(curTid, targetTid, FALSE);
-        if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
     }
 
-    // Stage 3: Last-resort Z-order raise (e.g. switching out of an elevated window where AttachThreadInput is blocked by UIPI)
+    // Stage 3: Non-blocking async Z-order pulse if foreground lock still resisted (e.g. elevated PowerShell)
     curFg = GetForegroundWindow();
     if (curFg != focusTarget && curFg != target) {
         bool wasTopmost = (GetWindowLongPtrW(focusTarget, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
         if (!wasTopmost) {
-            SetWindowPos(focusTarget, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-            SetWindowPos(focusTarget, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            SetWindowPos(focusTarget, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            SetWindowPos(focusTarget, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
-        BringWindowToTop(focusTarget);
         SetForegroundWindow(focusTarget);
-
-        // Only use SwitchToThisWindow when NOT maximized/fullscreen so maximized apps never shrink to 50%
         if (GetForegroundWindow() != focusTarget && GetForegroundWindow() != target &&
             !IsZoomed(target) && !IsWindowFullscreenOnPrimary(target)) {
             SwitchToThisWindow(focusTarget, TRUE);
         }
     }
 
+    // Wake WebView2/Chromium/Electron message pump immediately without blocking
+    PostMessageW(focusTarget, WM_NULL, 0, 0);
+    RecordMruForegroundWindow(target);
     UpdateFullscreenAutoHide();
+
     g_shell.shellDirty = true;
     if (g_shell.hwndBar && !g_shell.hiddenForFullscreen && !g_shell.barMouseDown) {
         SetTimer(g_shell.hwndBar, TIMER_SHELL_DEBOUNCE_ID, 60, nullptr);
@@ -1551,22 +1563,13 @@ LRESULT CALLBACK AltTabOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE && g_shell.altTabActive) {
-        // If another window stole focus while switcher was open, close overlay cleanly without getting stuck
-        g_shell.altTabActive = false;
-        g_shell.altTabPending.store(false);
-        if (g_shell.hwndBar) KillTimer(g_shell.hwndBar, TIMER_ALTTAB_WATCHDOG_ID);
-        ShowWindow(hwnd, SW_HIDE);
-        g_shell.altTabItems.clear();
-        g_shell.altTabTileRects.clear();
-        FreeAltTabBackBuffer();
-        return 0;
-    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void HandleAltTabStep(bool backwards) {
     if (!g_shell.altTabActive) {
+        SendDummyKeyUpCancelMenu();
+
         HWND prevFg = GetForegroundWindow();
         if (prevFg && prevFg != g_shell.hwndAltTab) {
             HWND rootFg = GetAncestor(prevFg, GA_ROOTOWNER);
@@ -1575,38 +1578,46 @@ void HandleAltTabStep(bool backwards) {
             g_shell.altTabPrevFg = nullptr;
         }
 
-        g_shell.altTabItems.clear();
+        std::vector<std::pair<HWND, std::wstring>> enumerated;
         EnumWindows([](HWND h, LPARAM lp) -> BOOL {
             if (!IsAltTabEligibleWindow(h)) return TRUE;
             wchar_t title[128]{};
             if (InternalGetWindowText(h, title, 128) <= 0) return TRUE;
             reinterpret_cast<std::vector<std::pair<HWND, std::wstring>>*>(lp)->emplace_back(h, title);
             return TRUE;
-        }, reinterpret_cast<LPARAM>(&g_shell.altTabItems));
+        }, reinterpret_cast<LPARAM>(&enumerated));
 
-        // Pin actual current foreground window to index 0 so topmost overlays never hijack Alt+Tab index 1!
-        if (g_shell.altTabPrevFg) {
-            auto itFg = std::find_if(g_shell.altTabItems.begin(), g_shell.altTabItems.end(),
-                [&](const auto& item) { return item.first == g_shell.altTabPrevFg; });
-            if (itFg != g_shell.altTabItems.end() && itFg != g_shell.altTabItems.begin()) {
-                auto moved = std::move(*itFg);
-                g_shell.altTabItems.erase(itFg);
-                g_shell.altTabItems.insert(g_shell.altTabItems.begin(), std::move(moved));
+        g_shell.altTabItems.clear();
+        std::unordered_set<HWND> added;
+        auto pushIfEligible = [&](HWND h) {
+            if (!h || added.count(h)) return;
+            for (const auto& item : enumerated) {
+                if (item.first == h) {
+                    added.insert(h);
+                    g_shell.altTabItems.push_back(item);
+                    return;
+                }
             }
+        };
+        if (g_shell.altTabPrevFg) pushIfEligible(g_shell.altTabPrevFg);
+        for (HWND mh : g_shell.mruWindows) pushIfEligible(mh);
+        for (const auto& item : enumerated) {
+            if (g_shell.altTabItems.size() >= 10) break;
+            if (added.insert(item.first).second) g_shell.altTabItems.push_back(item);
         }
 
         if (g_shell.altTabItems.size() > 10) g_shell.altTabItems.resize(10);
         if (g_shell.altTabItems.empty()) {
-            g_shell.altTabPending.store(false);
+            g_shell.altTabPending.store(false, std::memory_order_release);
             return;
         }
 
         g_shell.altTabActive = true;
+        g_shell.altTabActiveAtomic.store(true, std::memory_order_release);
         g_shell.altTabIdx = (g_shell.altTabItems.size() > 1) ? (backwards ? static_cast<int>(g_shell.altTabItems.size()) - 1 : 1) : 0;
 
-        // Fast-tap guard: if user already released Alt before STEP arrived, switch immediately without flashing overlay!
-        bool altStillDown = g_shell.altKeyDown || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-        if (!altStillDown || !g_shell.altTabPending.load()) {
+        bool altStillDown = g_shell.altKeyDownAtomic.load(std::memory_order_acquire) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+        if (!altStillDown || !g_shell.altTabPending.load(std::memory_order_acquire)) {
             HandleAltTabCommit(false);
             return;
         }
@@ -1620,8 +1631,7 @@ void HandleAltTabStep(bool backwards) {
                 RegisterClassExW(&wc);
                 regAT = true;
             }
-            // No WS_EX_NOACTIVATE: owning foreground legally lets ShellBai hand focus cleanly to ANY target app/game!
-            g_shell.hwndAltTab = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"ShellBaiAltTabOverlay", L"",
+            g_shell.hwndAltTab = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShellBaiAltTabOverlay", L"",
                 WS_POPUP, 0, 0, 320, 124, g_shell.hwndBar, nullptr, hInst, nullptr);
             if (g_shell.hwndAltTab) ApplyDarkPopupStyle(g_shell.hwndAltTab);
         }
@@ -1632,14 +1642,7 @@ void HandleAltTabStep(bool backwards) {
         int ox = (GetSystemMetrics(SM_CXSCREEN) - ow) / 2;
         int oy = (GetSystemMetrics(SM_CYSCREEN) - oh) / 2;
         if (g_shell.hwndAltTab) {
-            HWND fg = GetForegroundWindow();
-            DWORD curTid = GetCurrentThreadId();
-            DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-            AllowSetForegroundWindow(ASFW_ANY);
-            bool att = (fg && fgTid && fgTid != curTid && !IsHungAppWindow(fg)) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
-            SetWindowPos(g_shell.hwndAltTab, HWND_TOPMOST, ox, oy, ow, oh, SWP_SHOWWINDOW);
-            SetForegroundWindow(g_shell.hwndAltTab);
-            if (att) AttachThreadInput(curTid, fgTid, FALSE);
+            SetWindowPos(g_shell.hwndAltTab, HWND_TOPMOST, ox, oy, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             InvalidateRect(g_shell.hwndAltTab, nullptr, FALSE);
             UpdateWindow(g_shell.hwndAltTab);
         }
@@ -1652,29 +1655,28 @@ void HandleAltTabStep(bool backwards) {
 }
 
 void HandleAltTabCommit(bool cancel) {
-    g_shell.altTabPending.store(false);
+    g_shell.altTabPending.store(false, std::memory_order_release);
     if (g_shell.hwndBar) KillTimer(g_shell.hwndBar, TIMER_ALTTAB_WATCHDOG_ID);
     if (!g_shell.altTabActive) return;
     g_shell.altTabActive = false;
+    g_shell.altTabActiveAtomic.store(false, std::memory_order_release);
 
     HWND target = nullptr;
-    if (cancel) {
-        target = g_shell.altTabPrevFg;
-    } else if (g_shell.altTabIdx >= 0 && static_cast<size_t>(g_shell.altTabIdx) < g_shell.altTabItems.size()) {
+    if (!cancel && g_shell.altTabIdx >= 0 && static_cast<size_t>(g_shell.altTabIdx) < g_shell.altTabItems.size()) {
         target = g_shell.altTabItems[static_cast<size_t>(g_shell.altTabIdx)].first;
     }
     g_shell.altTabPrevFg = nullptr;
     g_shell.altTabItems.clear();
     g_shell.altTabTileRects.clear();
 
-    // Activate target BEFORE hiding hwndAltTab so ShellBai still owns foreground during SetForegroundWindow!
-    if (target && IsWindow(target)) {
-        ActivateWindowCleanly(target);
-    }
     if (g_shell.hwndAltTab && IsWindowVisible(g_shell.hwndAltTab)) {
         ShowWindow(g_shell.hwndAltTab, SW_HIDE);
     }
     FreeAltTabBackBuffer();
+
+    if (target && IsWindow(target)) {
+        ActivateWindowCleanly(target);
+    }
 }
 
 void FreeVolOsdBackBuffer() {
@@ -2325,7 +2327,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             SyncClipListener();
 
-            g_shell.hKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+            StartKeyboardHookThread();
             g_shell.hFgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
 
             g_shell.msgShellHook = RegisterWindowMessageW(L"SHELLHOOK");
@@ -2347,6 +2349,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_SHELLBAI_WINE: {
+            SendDummyKeyUpCancelMenu();
             HWND fg = GetForegroundWindow();
             if (fg && fg != g_shell.hwndBar && fg != g_shell.hwndDesktop && IsWindowFullscreenOnPrimary(fg)) {
                 ShowWindowAsync(fg, SW_MINIMIZE);
@@ -2357,6 +2360,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SHELLBAI_RUN_DLG:
+            SendDummyKeyUpCancelMenu();
             ShowTaskbarImmediately();
             OpenBuiltInRunDialog();
             return 0;
@@ -2365,14 +2369,17 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OpenBuiltInPowerDialog();
             return 0;
         case WM_SHELLBAI_WIND: {
+            SendDummyKeyUpCancelMenu();
             BarSlot tmp{BarSlotKind::ShowDesktop};
             TriggerSlotAction(tmp, false);
             return 0;
         }
         case WM_SHELLBAI_SNAP:
+            SendDummyKeyUpCancelMenu();
             SnapForegroundWindow(wp);
             return 0;
         case WM_SHELLBAI_TOGGLE_START:
+            SendDummyKeyUpCancelMenu();
             OpenOrToggleStartMenu();
             return 0;
         case WM_SHELLBAI_ACTIVATE_HWND: {
@@ -2381,19 +2388,23 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SHELLBAI_FG_CHANGED:
+            RecordMruForegroundWindow(GetForegroundWindow());
             UpdateFullscreenAutoHide();
-            if (!g_shell.hiddenForFullscreen) {
-                RebuildTaskbarSlots(false);
-                RefreshRecycleBinIconOnly();
+            if (!g_shell.hiddenForFullscreen && !g_shell.barMouseDown &&
+                !g_shell.altTabActive && !g_shell.altTabPending.load(std::memory_order_acquire)) {
+                g_shell.shellDirty = true;
+                SetTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID, 60, nullptr);
             }
             return 0;
         case WM_SHELLBAI_TASKMGR:
             LaunchPath(L"taskmgr.exe");
             return 0;
         case WM_SHELLBAI_SNIP:
+            SendDummyKeyUpCancelMenu();
             StartRegionSnipper();
             return 0;
         case WM_SHELLBAI_PRINTSCREEN:
+            SendDummyKeyUpCancelMenu();
             CaptureFullScreenScreenshot();
             return 0;
         case WM_SHELLBAI_VOLUME_KEY:
@@ -2455,7 +2466,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         case WM_ENDSESSION:
             if (wp) {
-                if (g_shell.hKbHook) { UnhookWindowsHookEx(g_shell.hKbHook); g_shell.hKbHook = nullptr; }
+                StopKeyboardHookThread();
                 if (g_shell.hFgHook) { UnhookWinEvent(g_shell.hFgHook); g_shell.hFgHook = nullptr; }
                 SetShellEcoMode(false);
             }
@@ -2747,7 +2758,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!g_shell.altTabActive) {
                     KillTimer(hwnd, TIMER_ALTTAB_WATCHDOG_ID);
                 } else if ((GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
-                    g_shell.altKeyDown = false;
+                    g_shell.altKeyDownAtomic.store(false, std::memory_order_release);
                     HandleAltTabCommit(false);
                 }
             }
@@ -3009,7 +3020,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FreeAltTabBackBuffer();
             CloseShellDarkMenu();
             CloseCustomizeWindowInternal();
-            if (g_shell.hKbHook) { UnhookWindowsHookEx(g_shell.hKbHook); g_shell.hKbHook = nullptr; }
+            StopKeyboardHookThread();
             if (g_shell.hFgHook) { UnhookWinEvent(g_shell.hFgHook); g_shell.hFgHook = nullptr; }
             if (g_shell.clipListenerActive) { RemoveClipboardFormatListener(hwnd); g_shell.clipListenerActive = false; }
             UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
@@ -3082,7 +3093,9 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FreeShellThemeBrushes();
             ReleaseCachedAudioEndpoint();
             SetShellEcoMode(false);
+            g_shell.mruWindows.clear();
             g_shell.hwndBar = nullptr;
+            SyncHookAtomics();
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
             return 0;

@@ -325,54 +325,70 @@ void SetStockTaskbarVisible(bool visible) {
     g_shell.hidStockTaskbar = !visible;
 }
 
+void SyncHookAtomics() {
+    g_shell.hwndBarAtomic.store(g_shell.hwndBar);
+    g_shell.hwndDesktopAtomic.store(g_shell.hwndDesktop);
+    g_shell.hwndTrayHostAtomic.store(g_shell.hwndTrayHost);
+    bool owns = (g_shell.hwndTrayHost != nullptr) || (FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr);
+    g_shell.ownsShellAtomic.store(owns);
+    g_shell.enableStartMenuAtomic.store(g_shell.enableStartMenu);
+}
+
+void SendDummyKeyUpCancelMenu() {
+    INPUT dummy{};
+    dummy.type = INPUT_KEYBOARD;
+    dummy.ki.wVk = 0xFF;
+    dummy.ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(1, &dummy, sizeof(dummy));
+}
+
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
+    // Dedicated KeyboardHookThread: zero SendInput, zero FindWindowW, zero blocking calls
     if (nCode == HC_ACTION) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        bool ownsShell = (g_shell.hwndTrayHost != nullptr) || (FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr);
+        HWND bar = g_shell.hwndBarAtomic.load(std::memory_order_relaxed);
+        bool ownsShell = g_shell.ownsShellAtomic.load(std::memory_order_relaxed);
 
-        if ((wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && ownsShell && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+        if ((wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && ownsShell && bar) {
             if (kb->vkCode == VK_VOLUME_MUTE || kb->vkCode == VK_VOLUME_DOWN || kb->vkCode == VK_VOLUME_UP) {
-                PostMessageW(g_shell.hwndBar, WM_SHELLBAI_VOLUME_KEY, static_cast<WPARAM>(kb->vkCode), 1);
+                PostMessageW(bar, WM_SHELLBAI_VOLUME_KEY, static_cast<WPARAM>(kb->vkCode), 1);
                 return 1;
             }
             if (kb->vkCode == VK_MEDIA_PLAY_PAUSE || kb->vkCode == VK_MEDIA_NEXT_TRACK ||
                 kb->vkCode == VK_MEDIA_PREV_TRACK || kb->vkCode == VK_MEDIA_STOP) {
-                PostMessageW(g_shell.hwndBar, WM_SHELLBAI_MEDIA_KEY, static_cast<WPARAM>(kb->vkCode), 0);
-                // Always let media key pass through so active media player/browser executes it
+                PostMessageW(bar, WM_SHELLBAI_MEDIA_KEY, static_cast<WPARAM>(kb->vkCode), 0);
             }
         }
 
         if (kb->flags & LLKHF_INJECTED) {
-            return CallNextHookEx(g_shell.hKbHook, nCode, wp, lp);
+            return CallNextHookEx(nullptr, nCode, wp, lp);
         }
         bool isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
         bool isAltKey = (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU);
 
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
-            if (isAltKey) g_shell.altKeyDown = true;
+            if (isAltKey) g_shell.altKeyDownAtomic.store(true, std::memory_order_relaxed);
 
-            if (ownsShell && g_shell.hwndBar && IsWindow(g_shell.hwndBar) && kb->vkCode == VK_TAB) {
-                bool altHeld = g_shell.altKeyDown || ((kb->flags & LLKHF_ALTDOWN) != 0);
+            if (ownsShell && bar && kb->vkCode == VK_TAB) {
+                bool altHeld = g_shell.altKeyDownAtomic.load(std::memory_order_relaxed) || ((kb->flags & LLKHF_ALTDOWN) != 0);
                 bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (altHeld && !ctrlHeld && !g_shell.winKeyDown) {
                     bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                    if (!g_shell.altTabPending.exchange(true) && !g_shell.altTabActive) {
-                        // Cancel bare-Alt menu-bar activation (SC_KEYMENU) on the previous app
-                        INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                        SendInput(1, &dummy, sizeof(dummy));
-                    }
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_STEP, shiftHeld ? 1 : 0, 0);
+                    g_shell.altTabPending.store(true, std::memory_order_release);
+                    PostMessageW(bar, WM_SHELLBAI_ALTTAB_STEP, shiftHeld ? 1 : 0, 0);
                     return 1;
                 }
             }
 
-            if (g_shell.hwndBar && IsWindow(g_shell.hwndBar) && kb->vkCode == VK_F4) {
-                bool altHeld = g_shell.altKeyDown || ((kb->flags & LLKHF_ALTDOWN) != 0);
+            if (bar && kb->vkCode == VK_F4) {
+                bool altHeld = g_shell.altKeyDownAtomic.load(std::memory_order_relaxed) || ((kb->flags & LLKHF_ALTDOWN) != 0);
                 bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 if (altHeld && !ctrlHeld && !shiftHeld && !g_shell.winKeyDown) {
                     HWND fg = GetForegroundWindow();
-                    bool onDesktopOrBar = (fg == nullptr || fg == g_shell.hwndDesktop || fg == g_shell.hwndBar || fg == g_shell.hwndTrayHost);
+                    HWND desk = g_shell.hwndDesktopAtomic.load(std::memory_order_relaxed);
+                    HWND tray = g_shell.hwndTrayHostAtomic.load(std::memory_order_relaxed);
+                    bool onDesktopOrBar = (fg == nullptr || fg == desk || fg == bar || fg == tray);
                     if (!onDesktopOrBar && fg) {
                         wchar_t cls[64]{};
                         if (GetClassNameW(fg, cls, 64) > 0) {
@@ -381,90 +397,108 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                         }
                     }
                     if (onDesktopOrBar) {
-                        PostMessageW(g_shell.hwndBar, WM_SHELLBAI_POWER_DLG, 0, 0);
+                        PostMessageW(bar, WM_SHELLBAI_POWER_DLG, 0, 0);
                         return 1;
                     }
                 }
             }
 
-            if (kb->vkCode == VK_ESCAPE) {
-                if ((g_shell.altTabActive || g_shell.altTabPending.load()) && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    g_shell.altTabPending.store(false);
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_CANCEL, 0, 0);
+            if (kb->vkCode == VK_ESCAPE && bar) {
+                if (g_shell.altTabActiveAtomic.load(std::memory_order_acquire) || g_shell.altTabPending.load(std::memory_order_acquire)) {
+                    g_shell.altTabPending.store(false, std::memory_order_release);
+                    PostMessageW(bar, WM_SHELLBAI_ALTTAB_CANCEL, 0, 0);
                     return 1;
                 }
                 bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                if (ctrlDown && shiftDown && !altDown && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_TASKMGR, 0, 0);
+                if (ctrlDown && shiftDown && !altDown) {
+                    PostMessageW(bar, WM_SHELLBAI_TASKMGR, 0, 0);
                     return 1;
                 }
             }
 
             if (isWinKey) {
                 if (!g_shell.winKeyDown) { g_shell.winKeyDown = true; g_shell.winComboUsed = false; }
-            } else if (g_shell.winKeyDown) {
+            } else if (g_shell.winKeyDown && bar) {
                 g_shell.winComboUsed = true;
-                if (kb->vkCode == 'E' && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_WINE, 0, 0);
+                if (kb->vkCode == 'E') { PostMessageW(bar, WM_SHELLBAI_WINE, 0, 0); return 1; }
+                if (kb->vkCode == 'R') { PostMessageW(bar, WM_SHELLBAI_RUN_DLG, 0, 0); return 1; }
+                if (kb->vkCode == 'D') { PostMessageW(bar, WM_SHELLBAI_WIND, 0, 0); return 1; }
+                if (kb->vkCode == VK_LEFT || kb->vkCode == VK_RIGHT || kb->vkCode == VK_UP || kb->vkCode == VK_DOWN) {
+                    PostMessageW(bar, WM_SHELLBAI_SNAP, static_cast<WPARAM>(kb->vkCode), 0);
                     return 1;
                 }
-                if (kb->vkCode == 'R' && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_RUN_DLG, 0, 0);
+                if (kb->vkCode == 'S' && ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)) {
+                    PostMessageW(bar, WM_SHELLBAI_SNIP, 0, 0);
                     return 1;
                 }
-                if (kb->vkCode == 'D' && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_WIND, 0, 0);
-                    return 1;
-                }
-                if ((kb->vkCode == VK_LEFT || kb->vkCode == VK_RIGHT || kb->vkCode == VK_UP || kb->vkCode == VK_DOWN) &&
-                    g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_SNAP, static_cast<WPARAM>(kb->vkCode), 0);
-                    return 1;
-                }
-                if (kb->vkCode == 'S' && ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_SNIP, 0, 0);
-                    return 1;
-                }
-                if (kb->vkCode == VK_SNAPSHOT && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_PRINTSCREEN, 0, 0);
+                if (kb->vkCode == VK_SNAPSHOT) {
+                    PostMessageW(bar, WM_SHELLBAI_PRINTSCREEN, 0, 0);
                     return 1;
                 }
             }
         } else if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
             if (isAltKey) {
-                g_shell.altKeyDown = false;
-                bool wasPending = g_shell.altTabPending.exchange(false);
-                if ((g_shell.altTabActive || wasPending) && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_COMMIT, 0, 0);
+                g_shell.altKeyDownAtomic.store(false, std::memory_order_release);
+                bool wasPending = g_shell.altTabPending.exchange(false, std::memory_order_acq_rel);
+                if ((g_shell.altTabActiveAtomic.load(std::memory_order_acquire) || wasPending) && bar) {
+                    PostMessageW(bar, WM_SHELLBAI_ALTTAB_COMMIT, 0, 0);
                 }
             }
             if (isWinKey) {
                 bool shouldToggleStart = (g_shell.winKeyDown && !g_shell.winComboUsed);
                 g_shell.winKeyDown = false;
                 g_shell.winComboUsed = false;
-                if (shouldToggleStart && g_shell.enableStartMenu && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
-                    INPUT dummy{}; dummy.type = INPUT_KEYBOARD; dummy.ki.wVk = 0xFF; dummy.ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(1, &dummy, sizeof(dummy));
-                    PostMessageW(g_shell.hwndBar, WM_SHELLBAI_TOGGLE_START, 0, 0);
+                if (shouldToggleStart && g_shell.enableStartMenuAtomic.load(std::memory_order_relaxed) && bar) {
+                    PostMessageW(bar, WM_SHELLBAI_TOGGLE_START, 0, 0);
                 }
             }
         }
     }
-    return CallNextHookEx(g_shell.hKbHook, nCode, wp, lp);
+    return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
+void StartKeyboardHookThread() {
+    if (g_shell.kbHookThread.joinable()) return;
+    SyncHookAtomics();
+    g_shell.kbHookThreadId.store(0);
+    g_shell.kbHookThread = std::thread([]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        MSG dummyMsg{};
+        PeekMessageW(&dummyMsg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        g_shell.kbHookThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+        HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+        g_shell.hKbHook = hook;
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (hook) UnhookWindowsHookEx(hook);
+        g_shell.hKbHook = nullptr;
+        g_shell.kbHookThreadId.store(0, std::memory_order_release);
+    });
+}
+
+void StopKeyboardHookThread() {
+    DWORD tid = g_shell.kbHookThreadId.load(std::memory_order_acquire);
+    if (tid != 0) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    } else if (g_shell.kbHookThread.joinable()) {
+        for (int i = 0; i < 40 && tid == 0; ++i) {
+            Sleep(5);
+            tid = g_shell.kbHookThreadId.load(std::memory_order_acquire);
+        }
+        if (tid != 0) PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    if (g_shell.kbHookThread.joinable()) {
+        g_shell.kbHookThread.join();
+    }
+    g_shell.hKbHook = nullptr;
 }
 
 
@@ -890,6 +924,7 @@ void ReloadShellConfig() {
 
     g_shell.taskbarHeight = ComputeTaskbarHeight();
     SyncClipListener();
+    SyncHookAtomics();
 }
 
 void SaveShellCustomizationsToIni() {
