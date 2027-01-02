@@ -1194,10 +1194,56 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD,
     }
 }
 
+bool IsWindowFullscreenOnPrimary(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (hwnd == g_shell.hwndBar || hwnd == g_shell.hwndDesktop || hwnd == g_shell.hwndTrayHost ||
+        hwnd == g_shell.hwndVolOsd || hwnd == g_shell.hwndHoverCard || hwnd == g_shell.hwndToast || hwnd == g_shell.hwndAltTab ||
+        hwnd == g_shell.hwndStartPopup || hwnd == g_shell.hwndSearchPopup || hwnd == g_shell.hwndClipPopup ||
+        hwnd == g_shell.hwndVolPopup || hwnd == g_shell.hwndCalPopup || hwnd == g_shell.hwndRunDlg ||
+        hwnd == g_shell.hwndPowerDlg || hwnd == g_shell.hwndCustomize || hwnd == g_shellMenu.hwnd) return false;
+
+    wchar_t cls[64]{};
+    GetClassNameW(hwnd, cls, 64);
+    if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+        _wcsicmp(cls, L"ShellBaiDesktopHost") == 0 || _wcsicmp(cls, L"Shell_TrayWnd") == 0) return false;
+
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(hMon, &mi) || !(mi.dwFlags & MONITORINFOF_PRIMARY)) return false;
+
+    RECT wr{};
+    bool gotRect = SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)));
+    if (!gotRect) gotRect = (GetWindowRect(hwnd, &wr) != FALSE);
+    if (!gotRect) return false;
+
+    // Must cover the full physical primary monitor (including the taskbar area beyond rcWork)
+    bool coversMonitor = (wr.left <= mi.rcMonitor.left + 2 && wr.top <= mi.rcMonitor.top + 2 &&
+                          wr.right >= mi.rcMonitor.right - 2 && wr.bottom >= mi.rcMonitor.bottom - 2);
+    if (!coversMonitor) return false;
+
+    // Normal maximized windows stop at rcWork.bottom (above the taskbar).
+    // Browsers (Chromium/WebView2/BrowseBai/Edge/Firefox) often keep WS_MAXIMIZE when entering YouTube fullscreen,
+    // so only reject maximized windows if work area was not reserved AND client area does not cover the monitor.
+    if (IsZoomed(hwnd)) {
+        bool hasWorkMargin = (mi.rcWork.bottom < mi.rcMonitor.bottom - 8);
+        if (!hasWorkMargin) {
+            RECT cr{};
+            if (GetClientRect(hwnd, &cr)) {
+                POINT tl{cr.left, cr.top}, br{cr.right, cr.bottom};
+                ClientToScreen(hwnd, &tl);
+                ClientToScreen(hwnd, &br);
+                bool clientCovers = (tl.x <= mi.rcMonitor.left + 2 && tl.y <= mi.rcMonitor.top + 2 &&
+                                     br.x >= mi.rcMonitor.right - 2 && br.y >= mi.rcMonitor.bottom - 2);
+                if (!clientCovers) return false;
+            }
+        }
+    }
+    return true;
+}
+
 void UpdateFullscreenAutoHide() {
     if (!g_shell.hwndBar || !IsWindow(g_shell.hwndBar)) return;
     HWND fg = GetForegroundWindow();
-    bool isFullscreen = false;
     bool anyPopupOpen = (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup)) ||
                         (g_shell.hwndSearchPopup && IsWindowVisible(g_shell.hwndSearchPopup)) ||
                         (g_shell.hwndClipPopup && IsWindowVisible(g_shell.hwndClipPopup)) ||
@@ -1206,33 +1252,9 @@ void UpdateFullscreenAutoHide() {
                         (g_shell.hwndRunDlg && IsWindowVisible(g_shell.hwndRunDlg)) ||
                         (g_shell.hwndPowerDlg && IsWindowVisible(g_shell.hwndPowerDlg)) ||
                         g_shell.altTabActive;
-    if (!anyPopupOpen && fg && fg != g_shell.hwndBar && fg != g_shell.hwndDesktop && fg != g_shell.hwndTrayHost &&
-        fg != g_shell.hwndVolOsd && fg != g_shell.hwndHoverCard && fg != g_shell.hwndToast && fg != g_shell.hwndAltTab &&
-        fg != g_shell.hwndStartPopup && fg != g_shell.hwndSearchPopup && fg != g_shell.hwndClipPopup &&
-        fg != g_shell.hwndVolPopup && fg != g_shell.hwndCalPopup && fg != g_shell.hwndRunDlg && fg != g_shell.hwndPowerDlg && fg != g_shell.hwndCustomize) {
-        wchar_t cls[64]{};
-        GetClassNameW(fg, cls, 64);
-        if (_wcsicmp(cls, L"Progman") != 0 && _wcsicmp(cls, L"WorkerW") != 0 && _wcsicmp(cls, L"ShellBaiDesktopHost") != 0) {
-            LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-            bool hasNormalFrame = ((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_THICKFRAME) != 0);
-            // A normal maximized browser/window is never fullscreen
-            if (!(IsZoomed(fg) && hasNormalFrame)) {
-                HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi{sizeof(mi)};
-                RECT wr{};
-                bool gotRect = SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)));
-                if (!gotRect) gotRect = (GetWindowRect(fg, &wr) != FALSE);
-                if (gotRect && GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
-                    // Must genuinely cover the full physical monitor including the taskbar area (beyond rcWork)
-                    if (wr.left <= mi.rcMonitor.left + 1 && wr.top <= mi.rcMonitor.top + 1 &&
-                        wr.right >= mi.rcMonitor.right - 1 && wr.bottom >= mi.rcMonitor.bottom - 1 &&
-                        !IsZoomed(fg)) {
-                        isFullscreen = true;
-                    }
-                }
-            }
-        }
-    }
+
+    bool isFullscreen = (!anyPopupOpen && IsWindowFullscreenOnPrimary(fg));
+
     if (isFullscreen && !g_shell.hiddenForFullscreen) {
         g_shell.hiddenForFullscreen = true;
         CloseAllPopups();
@@ -1248,26 +1270,6 @@ void UpdateFullscreenAutoHide() {
         ShowWindow(g_shell.hwndBar, SW_SHOWNOACTIVATE);
         SetWindowPos(g_shell.hwndBar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-}
-
-bool IsWindowFullscreenOnPrimary(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return false;
-    wchar_t cls[64]{};
-    GetClassNameW(hwnd, cls, 64);
-    if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 || _wcsicmp(cls, L"ShellBaiDesktopHost") == 0) return false;
-    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    bool hasNormalFrame = ((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_THICKFRAME) != 0);
-    if (IsZoomed(hwnd) && hasNormalFrame) return false;
-    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{sizeof(mi)};
-    RECT wr{};
-    bool gotRect = SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)));
-    if (!gotRect) gotRect = (GetWindowRect(hwnd, &wr) != FALSE);
-    if (gotRect && GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
-        return (wr.left <= mi.rcMonitor.left + 1 && wr.top <= mi.rcMonitor.top + 1 &&
-                wr.right >= mi.rcMonitor.right - 1 && wr.bottom >= mi.rcMonitor.bottom - 1 && !IsZoomed(hwnd));
-    }
-    return false;
 }
 
 void ActivateWindowCleanly(HWND target) {
@@ -2244,7 +2246,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == HSHELL_WINDOWCREATED || wp == HSHELL_WINDOWDESTROYED ||
                    wp == HSHELL_WINDOWACTIVATED || wp == HSHELL_RUDEAPPACTIVATED || wp == HSHELL_REDRAW) {
             g_shell.shellDirty = true;
-            if (!g_shell.hiddenForFullscreen && !g_shell.barMouseDown) {
+            if (!g_shell.barMouseDown) {
                 SetTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID, 90, nullptr);
             }
         }
@@ -2681,7 +2683,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == TIMER_POPUP_ANIM_ID) { StepPopupSlideFadeAnim(); }
             else if (wp == TIMER_SHELL_DEBOUNCE_ID) {
                 KillTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID);
-            KillTimer(hwnd, TIMER_ALTTAB_WATCHDOG_ID);
+                UpdateFullscreenAutoHide();
                 if (!g_shell.hiddenForFullscreen && !g_shell.barMouseDown) RebuildTaskbarSlots(false);
             }
             else if (wp == TIMER_ALTTAB_WATCHDOG_ID) {
@@ -2937,6 +2939,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, TIMER_HOVER_CARD_HIDE_ID);
             KillTimer(hwnd, TIMER_POPUP_ANIM_ID);
             KillTimer(hwnd, TIMER_SHELL_DEBOUNCE_ID);
+            KillTimer(hwnd, TIMER_ALTTAB_WATCHDOG_ID);
             g_shell.animActive = false;
             UnregisterHoverThumbnails();
             g_shell.volOsdAnimActive = false;

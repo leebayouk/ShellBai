@@ -1,10 +1,8 @@
-# ShellBai v2.1.1
+# ShellBai v2.1.2
 
 A lightweight, single-executable native Win32 C++20 Windows 10/11 shell replacement and utility suite built for minimal RAM and near-zero idle CPU.
 
-## What's New in v2.1.1
-- **Rock-Solid `Alt + Tab` Switching for Games & Apps:**
-  - **Legal Foreground Handoff:** Removed `WS_EX_NOACTIVATE` from `ShellBaiAltTabOverlay` so ShellBai legally owns foreground during Alt+Tab (just like stock Windows Task Switcher) and transfers focus to the target window BEFORE hiding the overlay, paired with `SPI_SETFOREGROUNDLOCKTIMEOUT = 0` in memory and a 3-stage hung-safe activation fallback (direct `SetForegroundWindow` -> `AttachThreadInput` -> non-destructive Z-order raise).
-  - **Stop Force-Minimizing Borderless Games:** Removed external `ShowWindowAsync(prevFg, SW_MINIMIZE)` during Alt+Tab so borderless fullscreen games never lose their DXGI swapchain or fail to reappear when switching back.
-  - **Modal Dialog & Minimized Restore Reliability:** Resolves `GetLastActivePopup(target)` so apps with open dialogs stay responsive, and pairs `ShowWindowAsync` with a hung-safe 120ms `SC_RESTORE` timeout so minimized apps and games un-minimize before receiving focus.
-  - **Zero Stuck Overlays or Menu-Bar Traps:** Added atomic `altTabPending` tracking + fast-tap immediate commit, dummy `0xFF` keyup injection to stop `SC_KEYMENU` menu-bar traps, `WS_EX_NOACTIVATE`/0x0 helper window filtering, `prevFg` index-0 pinning (so topmost overlays never hijack Alt+Tab order), clickable switcher tiles, and an 80ms Alt-release watchdog timer (active only while switching).
+## What's New in v2.1.2
+- **Fixed Taskbar Not Hiding in Fullscreen YouTube & Browser Videos:** Removed the `!IsZoomed(hwnd)` check in `IsWindowFullscreenOnPrimary()` that prevented maximized Chromium/WebView2/BrowseBai/Edge/Firefox windows from hiding the taskbar when entering HTML5 video or `F11` fullscreen. Now uses `DWMWA_EXTENDED_FRAME_BOUNDS` coverage of `rcMonitor` plus a client-area check when work area has no margin, and runs fullscreen evaluation inside `TIMER_SHELL_DEBOUNCE_ID` so entering and exiting YouTube fullscreen hides and restores the taskbar smoothly.
+- **Timer Cleanup Fix:** Moved `KillTimer(hwnd, TIMER_ALTTAB_WATCHDOG_ID)` out of `TIMER_SHELL_DEBOUNCE_ID` and into `WM_DESTROY` where it belongs.
+- **Stock-Style "This PC" Storage View in `ExplorerBai`:** Clicking **This PC** in the sidebar now displays your user folders and a live **Devices and drives** grid with drive icons, rounded storage usage bars (cyan normally, red at 90%+ full), and exact `X GB free of Y GB` readouts (`GetDiskFreeSpaceExW`). Supports double-click to open, middle-click for new tab, right-click for Drive/This PC context menus, `F5` live refresh, and zero idle RAM when closed or viewing normal folders.
