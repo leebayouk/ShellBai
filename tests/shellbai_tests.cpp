@@ -67,6 +67,8 @@ int FirstWeekdayRef(int y, int m) {
 }
 
 void TestVersionComparison() {
+    EXPECT_TRUE(IsNewerVer(L"2.2.0", L"2.1.3"));
+    EXPECT_TRUE(IsNewerVer(L"2.1.3", L"2.1.2"));
     EXPECT_TRUE(IsNewerVer(L"2.1.2", L"2.1.1"));
     EXPECT_TRUE(IsNewerVer(L"2.1.1", L"2.1.0"));
     EXPECT_TRUE(IsNewerVer(L"2.1.0", L"2.0.3"));
@@ -111,6 +113,14 @@ void TestDpiAndIniRoundTrip() {
 
     EXPECT_TRUE(WritePrivateProfileStringW(L"Customize", L"UltraLiteMode", L"1", testIni.c_str()) != FALSE);
     EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"UltraLiteMode", 0, testIni.c_str()) == 1);
+    EXPECT_TRUE(WritePrivateProfileStringW(L"Customize", L"TaskbarOnTop", L"1", testIni.c_str()) != FALSE);
+    EXPECT_TRUE(WritePrivateProfileStringW(L"Customize", L"Clock12Hour", L"1", testIni.c_str()) != FALSE);
+    EXPECT_TRUE(WritePrivateProfileStringW(L"Customize", L"ClockShowSeconds", L"1", testIni.c_str()) != FALSE);
+    EXPECT_TRUE(WritePrivateProfileStringW(L"Customize", L"IndicatorStyle", L"2", testIni.c_str()) != FALSE);
+    EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"TaskbarOnTop", 0, testIni.c_str()) == 1);
+    EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"Clock12Hour", 0, testIni.c_str()) == 1);
+    EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"ClockShowSeconds", 0, testIni.c_str()) == 1);
+    EXPECT_TRUE(GetPrivateProfileIntW(L"Customize", L"IndicatorStyle", 0, testIni.c_str()) == 2);
 
     DeleteFileW(testIni.c_str());
 }
@@ -190,7 +200,7 @@ int main() {
     TestWin32RuntimeSmoke();
 
     if (g_failed == 0) {
-        std::printf("[PASS] All ShellBai v2.1.2 unit & Win32 smoke tests passed.\n");
+        std::printf("[PASS] All ShellBai v2.2.0 unit & Win32 smoke tests passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failed);

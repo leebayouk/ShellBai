@@ -1042,6 +1042,7 @@ void UpdateNavStates() {
         if (b.id == NavBtnId::Back) b.enabled = (g_exp.historyIndex > 0);
         else if (b.id == NavBtnId::Forward) b.enabled = (g_exp.historyIndex >= 0 && static_cast<size_t>(g_exp.historyIndex + 1) < g_exp.history.size());
         else if (b.id == NavBtnId::Up) b.enabled = (!g_exp.inThisPcView && p.has_parent_path() && p.parent_path() != p);
+        else if (b.id == NavBtnId::NewFolder) b.enabled = !g_exp.inThisPcView;
     }
     if (g_exp.hwndMain) InvalidateRect(g_exp.hwndMain, nullptr, FALSE);
 }
@@ -3484,8 +3485,7 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (auto* initial = reinterpret_cast<std::wstring*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams); initial && !initial->empty()) {
                 startDir = *initial;
             } else {
-                PWSTR desktop = nullptr;
-                if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop) { startDir = desktop; CoTaskMemFree(desktop); }
+                startDir = L"::THISPC::";
             }
             g_exp.tabs.clear();
             g_exp.cutPaths.clear();
@@ -3591,16 +3591,29 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (const auto& b : g_exp.navBtns) {
                 if (b.enabled && PtInRect(&b.rc, pt)) {
                     switch (b.id) {
-                        case NavBtnId::NewTab: AddNewTab(g_exp.currentPath.empty() ? L"C:\\" : g_exp.currentPath); break;
+                        case NavBtnId::NewTab: AddNewTab(g_exp.currentPath.empty() ? L"::THISPC::" : g_exp.currentPath); break;
                         case NavBtnId::Back: if (g_exp.historyIndex > 0) { --g_exp.historyIndex; LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false); } break;
                         case NavBtnId::Forward: if (g_exp.historyIndex >= 0 && static_cast<size_t>(g_exp.historyIndex + 1) < g_exp.history.size()) { ++g_exp.historyIndex; LoadDirectory(g_exp.history[static_cast<size_t>(g_exp.historyIndex)], false); } break;
                         case NavBtnId::Up: { fs::path p(g_exp.currentPath); if (p.has_parent_path() && p.parent_path() != p) LoadDirectory(p.parent_path().wstring(), true); } break;
                         case NavBtnId::Refresh: LoadDirectory(g_exp.currentPath, false); break;
-                        case NavBtnId::NewFolder: CreateNewFolder(); break;
-                        case NavBtnId::Terminal: LaunchExplorerAsync(L"cmd.exe", L"", g_exp.currentPath); break;
+                        case NavBtnId::NewFolder: if (!g_exp.inThisPcView) CreateNewFolder(); break;
+                        case NavBtnId::Terminal: {
+                            std::wstring dir = g_exp.inThisPcView ? L"C:\\" : g_exp.currentPath;
+                            if (g_exp.inThisPcView) {
+                                PWSTR prof = nullptr;
+                                if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &prof)) && prof) { dir = prof; CoTaskMemFree(prof); }
+                            }
+                            LaunchExplorerAsync(L"cmd.exe", L"", dir);
+                            break;
+                        }
                         case NavBtnId::PowerShell: {
-                            std::wstring args = L"-NoExit -Command \"Set-Location -LiteralPath '" + g_exp.currentPath + L"'\"";
-                            LaunchExplorerAsync(L"powershell.exe", args, g_exp.currentPath);
+                            std::wstring dir = g_exp.inThisPcView ? L"C:\\" : g_exp.currentPath;
+                            if (g_exp.inThisPcView) {
+                                PWSTR prof = nullptr;
+                                if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &prof)) && prof) { dir = prof; CoTaskMemFree(prof); }
+                            }
+                            std::wstring args = L"-NoExit -Command \"Set-Location -LiteralPath '" + dir + L"'\"";
+                            LaunchExplorerAsync(L"powershell.exe", args, dir);
                             break;
                         }
                         case NavBtnId::Hidden: {
@@ -3659,7 +3672,7 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             switch (id) {
-                case IDM_FILE_NEW_TAB: AddNewTab(g_exp.currentPath.empty() ? L"C:\\" : g_exp.currentPath); return 0;
+                case IDM_FILE_NEW_TAB: AddNewTab(g_exp.currentPath.empty() ? L"::THISPC::" : g_exp.currentPath); return 0;
                 case IDM_FILE_CLOSE_TAB: CloseTabAt(g_exp.activeTab); return 0;
                 case IDM_VIEW_REFRESH: LoadDirectory(g_exp.currentPath, false); return 0;
                 case IDM_FILE_NEW_FOLDER: CreateNewFolder(); return 0;
@@ -3904,7 +3917,7 @@ void OpenExplorerAtPath(const std::wstring& path) {
     if (IsExplorerWindowOpen()) {
         if (!path.empty()) LoadDirectory(path, true);
         ForceWindowToForeground(g_exp.hwndMain);
-        SetFocus(g_exp.hwndList);
+        SetFocus((g_exp.inThisPcView && g_exp.hwndThisPc) ? g_exp.hwndThisPc : g_exp.hwndList);
         return;
     }
 
@@ -3927,7 +3940,8 @@ void OpenExplorerAtPath(const std::wstring& path) {
     if (hwnd) {
         ForceWindowToForeground(hwnd);
         UpdateWindow(hwnd);
-        if (g_exp.hwndList) SetFocus(g_exp.hwndList);
+        if (g_exp.inThisPcView && g_exp.hwndThisPc) SetFocus(g_exp.hwndThisPc);
+        else if (g_exp.hwndList) SetFocus(g_exp.hwndList);
     }
 }
 
@@ -3946,7 +3960,7 @@ bool HandleExplorerAccelerator(const MSG& msg) {
     HWND focus = GetFocus();
     bool inEdit = (focus == g_exp.hwndAddress || focus == g_exp.hwndSearch);
 
-    if (ctrl && !shift && !alt && msg.wParam == 'T') { AddNewTab(g_exp.currentPath.empty() ? L"C:\\" : g_exp.currentPath); return true; }
+    if (ctrl && !shift && !alt && msg.wParam == 'T') { AddNewTab(g_exp.currentPath.empty() ? L"::THISPC::" : g_exp.currentPath); return true; }
     if (ctrl && !shift && !alt && msg.wParam == 'W') { CloseTabAt(g_exp.activeTab); return true; }
     if (ctrl && !alt && msg.wParam == VK_TAB && g_exp.tabs.size() > 1) {
         int n = static_cast<int>(g_exp.tabs.size());

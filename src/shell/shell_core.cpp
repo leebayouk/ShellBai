@@ -10,6 +10,14 @@ int ComputeTaskbarHeight() {
     return ScaleDpi(base, g_shell.hwndBar);
 }
 
+int ComputePopupYForTaskbar(const RECT& barRc, int popupH, int gap) {
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    if (g_shell.taskbarOnTop) {
+        return std::clamp<int>(static_cast<int>(barRc.bottom) + gap, 4, std::max<int>(4, sh - popupH - 4));
+    }
+    return std::max<int>(4, static_cast<int>(barRc.top) - popupH - gap);
+}
+
 static COLORREF AdjustRgb(COLORREF c, int delta) {
     int r = std::clamp<int>(static_cast<int>(GetRValue(c)) + delta, 0, 255);
     int g = std::clamp<int>(static_cast<int>(GetGValue(c)) + delta, 0, 255);
@@ -874,6 +882,11 @@ void ReloadShellConfig() {
     g_shell.deskGapY = std::clamp<int>(GetPrivateProfileIntW(L"Customize", L"DeskGapY", 12, g_shell.iniPath.c_str()), 4, 40);
     g_shell.fontSizePx = std::clamp<int>(GetPrivateProfileIntW(L"Customize", L"FontSizePx", 12, g_shell.iniPath.c_str()), 10, 16);
     g_shell.ultraLiteMode = GetPrivateProfileIntW(L"Customize", L"UltraLiteMode", 0, g_shell.iniPath.c_str()) != 0;
+    g_shell.taskbarOnTop = GetPrivateProfileIntW(L"Customize", L"TaskbarOnTop", 0, g_shell.iniPath.c_str()) != 0;
+    g_shell.clock12Hour = GetPrivateProfileIntW(L"Customize", L"Clock12Hour", 0, g_shell.iniPath.c_str()) != 0;
+    g_shell.clockShowSeconds = GetPrivateProfileIntW(L"Customize", L"ClockShowSeconds", 0, g_shell.iniPath.c_str()) != 0;
+    g_shell.showDesktopIcons = GetPrivateProfileIntW(L"Desktop", L"ShowDesktopIcons", 1, g_shell.iniPath.c_str()) != 0;
+    g_shell.indicatorStyle = std::clamp<int>(GetPrivateProfileIntW(L"Customize", L"IndicatorStyle", 0, g_shell.iniPath.c_str()), 0, 2);
 
     g_shell.taskbarHeight = ComputeTaskbarHeight();
     SyncClipListener();
@@ -909,6 +922,11 @@ void SaveShellCustomizationsToIni() {
     putInt(L"Customize", L"DeskGapY", g_shell.deskGapY);
     putInt(L"Customize", L"FontSizePx", g_shell.fontSizePx);
     putInt(L"Customize", L"UltraLiteMode", g_shell.ultraLiteMode ? 1 : 0);
+    putInt(L"Customize", L"TaskbarOnTop", g_shell.taskbarOnTop ? 1 : 0);
+    putInt(L"Customize", L"Clock12Hour", g_shell.clock12Hour ? 1 : 0);
+    putInt(L"Customize", L"ClockShowSeconds", g_shell.clockShowSeconds ? 1 : 0);
+    putInt(L"Desktop", L"ShowDesktopIcons", g_shell.showDesktopIcons ? 1 : 0);
+    putInt(L"Customize", L"IndicatorStyle", g_shell.indicatorStyle);
 }
 
 void ResetShellCustomizationsToDefaults() {
@@ -932,6 +950,11 @@ void ResetShellCustomizationsToDefaults() {
     g_shell.deskGapY = 12;
     g_shell.fontSizePx = 12;
     g_shell.ultraLiteMode = false;
+    g_shell.taskbarOnTop = false;
+    g_shell.clock12Hour = false;
+    g_shell.clockShowSeconds = false;
+    g_shell.showDesktopIcons = true;
+    g_shell.indicatorStyle = 0;
     SaveShellCustomizationsToIni();
     ApplyShellAppearanceLive(true);
 }
@@ -941,11 +964,13 @@ void ApplyShellAppearanceLive(bool refreshDesktop) {
     RebuildShellFonts();
     g_shell.taskbarHeight = ComputeTaskbarHeight();
     if (g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
+        FreeTaskbarBackBuffer();
         SetLayeredWindowAttributes(g_shell.hwndBar, 0, static_cast<BYTE>(std::clamp<int>(g_shell.taskbarAlpha, 165, 255)), LWA_ALPHA);
         RegisterTaskbarAppBar();
         SyncTaskbarRefreshTimer();
-        if (g_shell.showStatsPill) UpdateSystemStatsPill();
+        UpdateTrayStrings(false);
         RebuildTaskbarSlots(true);
+        RedrawWindow(g_shell.hwndBar, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     }
     if (refreshDesktop && g_shell.hwndDesktop && IsWindow(g_shell.hwndDesktop)) {
         LoadWallpaperAndDesktopIcons();
@@ -1167,7 +1192,7 @@ void RefreshRecycleBinIconOnly() {
     bool nowFull = IsRecycleBinNonEmpty();
     if (nowFull == g_shell.recycleBinWasFull) return;
     g_shell.recycleBinWasFull = nowFull;
-    for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) {
+    if (g_shell.showDesktopIcons) for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) {
         auto& d = g_shell.desktopItems[i];
         if (!d.isRecycleBin) continue;
         if (d.hIcon) {
@@ -1524,17 +1549,17 @@ LRESULT CALLBACK SnipOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             if (g_snip.dragging) {
                 RECT sel{
-                    std::min(g_snip.startPt.x, g_snip.curPt.x),
-                    std::min(g_snip.startPt.y, g_snip.curPt.y),
-                    std::max(g_snip.startPt.x, g_snip.curPt.x),
-                    std::max(g_snip.startPt.y, g_snip.curPt.y)
+                    std::min<LONG>(g_snip.startPt.x, g_snip.curPt.x),
+                    std::min<LONG>(g_snip.startPt.y, g_snip.curPt.y),
+                    std::max<LONG>(g_snip.startPt.x, g_snip.curPt.x),
+                    std::max<LONG>(g_snip.startPt.y, g_snip.curPt.y)
                 };
                 int sw = sel.right - sel.left, sh = sel.bottom - sel.top;
                 if (sw > 0 && sh > 0) {
                     SelectObject(src, g_snip.hFullBmp);
                     BitBlt(mem, sel.left, sel.top, sw, sh, src, sel.left, sel.top, SRCCOPY);
 
-                    HPEN pen = CreatePen(PS_SOLID, 2, RGB(0, 198, 248));
+                    HPEN pen = CreatePen(PS_SOLID, 2, ShellAccentColor());
                     HGDIOBJ op = SelectObject(mem, pen);
                     HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
                     Rectangle(mem, sel.left, sel.top, sel.right, sel.bottom);
@@ -1544,18 +1569,16 @@ LRESULT CALLBACK SnipOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     wchar_t dimBuf[48]{};
                     swprintf_s(dimBuf, L"%d x %d", sw, sh);
                     RECT tagRc{sel.left, std::max<LONG>(4L, sel.top - 24L), sel.left + 84L, std::max<LONG>(26L, sel.top - 2L)};
-                    HBRUSH tb = CreateSolidBrush(RGB(18, 22, 30));
-                    FillRect(mem, &tagRc, tb);
-                    DeleteObject(tb);
+                    if (g_shell.hPopupBg) FillRect(mem, &tagRc, g_shell.hPopupBg);
                     SetBkMode(mem, TRANSPARENT);
                     SelectObject(mem, g_shell.hSmallFont);
-                    SetTextColor(mem, RGB(0, 198, 248));
+                    SetTextColor(mem, ShellAccentColor());
                     DrawTextW(mem, dimBuf, -1, &tagRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
             } else {
                 RECT hintRc{(g_snip.vw - 290) / 2, 18, (g_snip.vw + 290) / 2, 46};
-                HBRUSH hb = CreateSolidBrush(RGB(18, 22, 30));
-                HPEN hp = CreatePen(PS_SOLID, 1, RGB(0, 198, 248));
+                HBRUSH hb = CreateSolidBrush(ShellPopupBgColor());
+                HPEN hp = CreatePen(PS_SOLID, 1, ShellAccentColor());
                 HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
                 RoundRect(mem, hintRc.left, hintRc.top, hintRc.right, hintRc.bottom, 10, 10);
                 SelectObject(mem, ob); SelectObject(mem, op);
@@ -1748,7 +1771,8 @@ void ShowBriefToast(const std::wstring& message, const std::wstring& title) {
         int th = rich ? 62 : 36;
         int sw = GetSystemMetrics(SM_CXSCREEN);
         int sh = GetSystemMetrics(SM_CYSCREEN);
-        SetWindowPos(g_shell.hwndToast, HWND_TOPMOST, sw - tw - 14, sh - g_shell.taskbarHeight - th - 12, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        int ty = g_shell.taskbarOnTop ? (g_shell.taskbarHeight + 12) : (sh - g_shell.taskbarHeight - th - 12);
+        SetWindowPos(g_shell.hwndToast, HWND_TOPMOST, sw - tw - 14, ty, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(g_shell.hwndToast, nullptr, FALSE);
         SetTimer(g_shell.hwndBar, TIMER_TOAST_HIDE_ID, rich ? 3600 : 1600, nullptr);
     }
@@ -2263,7 +2287,7 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             int found = -1;
-            for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
+            if (g_shell.showDesktopIcons) for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
             if (found != g_shell.hoverDeskIdx) {
                 int prev = g_shell.hoverDeskIdx;
                 g_shell.hoverDeskIdx = found;
@@ -2286,7 +2310,7 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             int found = -1;
-            for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
+            if (g_shell.showDesktopIcons) for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
 
             if (found >= 0) {
                 if (ctrl) {
@@ -2489,7 +2513,7 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONUP: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             int found = -1;
-            for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
+            if (g_shell.showDesktopIcons) for (size_t i = 0; i < g_shell.desktopItems.size(); ++i) if (PtInRect(&g_shell.desktopItems[i].rc, pt)) { found = static_cast<int>(i); break; }
             if (found != g_shell.selectedDeskIdx) {
                 int prev = g_shell.selectedDeskIdx;
                 g_shell.selectedDeskIdx = found;
@@ -2525,15 +2549,13 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     {IDM_DESK_REFRESH,    ShellMenuGlyph::Refresh,   L"Refresh (F5)", false, {}},
                     {IDM_DESK_TERMINAL,   ShellMenuGlyph::Terminal,  L"Open Terminal", false, {}},
                 };
-                int nextSzCmd = (g_shell.deskIconSizeMode == 0) ? IDM_DESK_SIZE_MEDIUM : ((g_shell.deskIconSizeMode == 1) ? IDM_DESK_SIZE_LARGE : IDM_DESK_SIZE_SMALL);
-                const wchar_t* szLbl = (g_shell.deskIconSizeMode == 0) ? L"Icon Size: Small" : ((g_shell.deskIconSizeMode == 2) ? L"Icon Size: Large" : L"Icon Size: Medium");
-                rows.push_back({static_cast<UINT>(nextSzCmd), ShellMenuGlyph::Display, szLbl});
+                rows.push_back({IDM_DESK_CUSTOMIZE, ShellMenuGlyph::Hub, L"Customize Icons & Shell..."});
+                rows.push_back({IDM_DESK_TOGGLE_ICONS, ShellMenuGlyph::Check, L"Show Desktop Icons", g_shell.showDesktopIcons});
                 rows.push_back({IDM_DESK_TOGGLE_RECYCLE, ShellMenuGlyph::Check, L"Show Recycle Bin", g_shell.showRecycleBin});
                 rows.push_back({IDM_DESK_RESET_LAYOUT, ShellMenuGlyph::Refresh, L"Reset Icon Layout"});
                 rows.push_back({0});
                 rows.push_back({IDM_DESK_DISPLAY, ShellMenuGlyph::Display, L"Display Settings"});
                 rows.push_back({IDM_DESK_PERSONALIZE, ShellMenuGlyph::Wallpaper, L"Wallpaper"});
-                rows.push_back({IDM_DESK_CUSTOMIZE, ShellMenuGlyph::Hub, L"Customize Shell..."});
                 rows.push_back({IDM_DESK_HUB, ShellMenuGlyph::Hub, L"ShellBai Hub"});
             }
             ShowShellDarkMenu(hwnd, scr, std::move(rows), std::move(q), 192);
@@ -2592,6 +2614,11 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         RefreshRecycleBinIconOnly();
                     }
+                    return 0;
+                case IDM_DESK_TOGGLE_ICONS:
+                    g_shell.showDesktopIcons = !g_shell.showDesktopIcons;
+                    SaveShellCustomizationsToIni();
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 case IDM_DESK_TOGGLE_RECYCLE:
                     g_shell.showRecycleBin = !g_shell.showRecycleBin;

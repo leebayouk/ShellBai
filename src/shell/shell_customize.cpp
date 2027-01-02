@@ -5,11 +5,12 @@ namespace shellbai {
 namespace {
 
 constexpr int CUST_W = 472;
-constexpr int CUST_H = 540;
+constexpr int CUST_H = 592;
 
 enum class CustHitKind {
     None, ThemePreset, AccentSwatch, CustomAccent, CustomBg, ResetBg,
-    StepMinus, StepPlus, ToggleCentered, ToggleStats, ToggleUltraLite, ResetAll, CloseBtn
+    StepMinus, StepPlus, ToggleCentered, ToggleStats, ToggleUltraLite,
+    ToggleBarTop, ToggleClock12h, ToggleClockSec, CycleIndicator, ToggleDeskIcons, ResetAll, CloseBtn
 };
 
 enum class CustStepperId {
@@ -132,10 +133,10 @@ const CustStepperRow kStepperRows[] = {
     {CustStepperId::TbHeight,     L"Bar Height",    0, 254},
     {CustStepperId::TbAlpha,      L"Opacity",       1, 254},
     {CustStepperId::FontSize,     L"Font Size",     0, 284},
-    // Desktop card (y = 400..452)
-    {CustStepperId::DeskIconPx,   L"Icon Size",     0, 400},
-    {CustStepperId::DeskGapX,     L"Gap X (Horiz)", 1, 400},
-    {CustStepperId::DeskGapY,     L"Gap Y (Vert)",  0, 430},
+    // Desktop card (y = 434..486)
+    {CustStepperId::DeskIconPx,   L"Icon Size",     0, 434},
+    {CustStepperId::DeskGapX,     L"Gap X (Horiz)", 1, 434},
+    {CustStepperId::DeskGapY,     L"Gap Y (Vert)",  0, 464},
 };
 
 void RebuildCustomizeHits() {
@@ -163,14 +164,25 @@ void RebuildCustomizeHits() {
         g_cust.hits.push_back({CustHitKind::StepPlus,  0, r.id, {bx + 186, r.y, bx + 210, r.y + 22}});
     }
 
-    // 3 compact quick toggles (y = 318..342)
+    // Indicator style pill on right side of Font Size row (y = 284..306)
+    g_cust.hits.push_back({CustHitKind::CycleIndicator,  0, CustStepperId::TbIconSize, {244, 284, 454, 306}});
+
+    // Taskbar quick toggles row 1 (y = 318..342)
     g_cust.hits.push_back({CustHitKind::ToggleCentered,  0, CustStepperId::TbIconSize, {18,  318, 158, 342}});
     g_cust.hits.push_back({CustHitKind::ToggleStats,     0, CustStepperId::TbIconSize, {166, 318, 306, 342}});
     g_cust.hits.push_back({CustHitKind::ToggleUltraLite, 0, CustStepperId::TbIconSize, {314, 318, 454, 342}});
 
-    // Footer buttons (y = 486..518)
-    g_cust.hits.push_back({CustHitKind::ResetAll, 0, CustStepperId::TbIconSize, {18,  486, 152, 518}});
-    g_cust.hits.push_back({CustHitKind::CloseBtn, 0, CustStepperId::TbIconSize, {348, 486, 454, 518}});
+    // Taskbar quick toggles row 2 (y = 350..374)
+    g_cust.hits.push_back({CustHitKind::ToggleBarTop,    0, CustStepperId::TbIconSize, {18,  350, 158, 374}});
+    g_cust.hits.push_back({CustHitKind::ToggleClock12h,  0, CustStepperId::TbIconSize, {166, 350, 306, 374}});
+    g_cust.hits.push_back({CustHitKind::ToggleClockSec,  0, CustStepperId::TbIconSize, {314, 350, 454, 374}});
+
+    // Desktop icons visibility pill on right side of Gap Y row (y = 464..486)
+    g_cust.hits.push_back({CustHitKind::ToggleDeskIcons, 0, CustStepperId::TbIconSize, {244, 464, 454, 486}});
+
+    // Footer buttons (y = 538..570)
+    g_cust.hits.push_back({CustHitKind::ResetAll, 0, CustStepperId::TbIconSize, {18,  538, 152, 570}});
+    g_cust.hits.push_back({CustHitKind::CloseBtn, 0, CustStepperId::TbIconSize, {348, 538, 454, 570}});
 }
 
 void PaintCustomizeWindow(HWND hwnd, HDC hdc) {
@@ -238,8 +250,8 @@ void PaintCustomizeWindow(HWND hwnd, HDC hdc) {
         DrawTextW(mem, L"Applies live to Taskbar, Desktop & Start Menu with zero extra idle RAM.", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         drawCard(10, 54,  w - 20, 96);  // Themes & Colors (54..150)
-        drawCard(10, 160, w - 20, 196); // Taskbar & Fonts (160..356)
-        drawCard(10, 366, w - 20, 100); // Desktop Grid & Icons (366..466)
+        drawCard(10, 160, w - 20, 230); // Taskbar, Clock & Font (160..390)
+        drawCard(10, 400, w - 20, 120); // Desktop Grid & Icons (400..520)
 
         auto drawSecHdr = [&](int y, const wchar_t* title) {
             SelectObject(mem, g_cust.hBoldFont);
@@ -248,8 +260,8 @@ void PaintCustomizeWindow(HWND hwnd, HDC hdc) {
             DrawTextW(mem, title, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         };
         drawSecHdr(56,  L"THEMES & COLORS");
-        drawSecHdr(168, L"TASKBAR, TRAY & FONT SIZE");
-        drawSecHdr(374, L"DESKTOP GRID & ICONS");
+        drawSecHdr(168, L"TASKBAR, CLOCK & FONT");
+        drawSecHdr(408, L"DESKTOP GRID & ICONS");
 
         for (size_t i = 0; i < g_cust.hits.size(); ++i) {
             const auto& hit = g_cust.hits[i];
@@ -292,6 +304,23 @@ void PaintCustomizeWindow(HWND hwnd, HDC hdc) {
                     break;
                 case CustHitKind::ToggleUltraLite:
                     drawPillBtn(hit.rc, g_shell.ultraLiteMode ? L"Ultra-Lite: ON" : L"Ultra-Lite: OFF", g_shell.ultraLiteMode, hov);
+                    break;
+                case CustHitKind::ToggleBarTop:
+                    drawPillBtn(hit.rc, g_shell.taskbarOnTop ? L"Position: Top" : L"Position: Bottom", g_shell.taskbarOnTop, hov);
+                    break;
+                case CustHitKind::ToggleClock12h:
+                    drawPillBtn(hit.rc, g_shell.clock12Hour ? L"Clock: 12-Hour" : L"Clock: 24-Hour", g_shell.clock12Hour, hov);
+                    break;
+                case CustHitKind::ToggleClockSec:
+                    drawPillBtn(hit.rc, g_shell.clockShowSeconds ? L"Seconds: ON" : L"Seconds: OFF", g_shell.clockShowSeconds, hov);
+                    break;
+                case CustHitKind::CycleIndicator: {
+                    const wchar_t* indLbl = (g_shell.indicatorStyle == 1) ? L"Indicator: Dot" : ((g_shell.indicatorStyle == 2) ? L"Indicator: Full" : L"Indicator: Bar");
+                    drawPillBtn(hit.rc, indLbl, g_shell.indicatorStyle != 0, hov);
+                    break;
+                }
+                case CustHitKind::ToggleDeskIcons:
+                    drawPillBtn(hit.rc, g_shell.showDesktopIcons ? L"Desktop Icons: ON" : L"Desktop Icons: OFF", g_shell.showDesktopIcons, hov);
                     break;
                 case CustHitKind::ResetAll:
                     drawPillBtn(hit.rc, L"Reset Defaults", false, hov);
@@ -432,6 +461,28 @@ LRESULT CALLBACK CustomizeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (g_shell.ultraLiteMode) g_shell.showStatsPill = false;
                         changed = true;
                         break;
+                    case CustHitKind::ToggleBarTop:
+                        g_shell.taskbarOnTop = !g_shell.taskbarOnTop;
+                        changed = true;
+                        refreshDesk = true;
+                        break;
+                    case CustHitKind::ToggleClock12h:
+                        g_shell.clock12Hour = !g_shell.clock12Hour;
+                        changed = true;
+                        break;
+                    case CustHitKind::ToggleClockSec:
+                        g_shell.clockShowSeconds = !g_shell.clockShowSeconds;
+                        changed = true;
+                        break;
+                    case CustHitKind::CycleIndicator:
+                        g_shell.indicatorStyle = (g_shell.indicatorStyle + 1) % 3;
+                        changed = true;
+                        break;
+                    case CustHitKind::ToggleDeskIcons:
+                        g_shell.showDesktopIcons = !g_shell.showDesktopIcons;
+                        changed = true;
+                        refreshDesk = true;
+                        break;
                     case CustHitKind::ResetAll:
                         ResetShellCustomizationsToDefaults();
                         InvalidateRect(hwnd, nullptr, FALSE);
@@ -462,6 +513,7 @@ LRESULT CALLBACK CustomizeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             FreeCustomizeResources();
             g_shell.hwndCustomize = nullptr;
+            if (!IsShellTaskbarOpen()) { FreeShellFonts(); FreeShellThemeBrushes(); }
             TrimProcessWorkingSet();
             RequestQuitIfNoWindows();
             return 0;

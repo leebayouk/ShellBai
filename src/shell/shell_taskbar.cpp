@@ -429,12 +429,15 @@ void RegisterTaskbarAppBar() {
     mm.iArrange = ARW_HIDE | ARW_BOTTOMLEFT;
     SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(MINIMIZEDMETRICS), &mm, SPIF_SENDCHANGE);
 
-    // Reserve taskbar space via SPI_SETWORKAREA so maximized browsers & apps stop above the taskbar even without explorer.exe
-    RECT workArea{0, 0, screenW, screenH - g_shell.taskbarHeight};
+    // Reserve taskbar space via SPI_SETWORKAREA for either Top or Bottom taskbar
+    RECT workArea = g_shell.taskbarOnTop
+        ? RECT{0, g_shell.taskbarHeight, screenW, screenH}
+        : RECT{0, 0, screenW, screenH - g_shell.taskbarHeight};
     SystemParametersInfoW(SPI_SETWORKAREA, 0, &workArea, SPIF_SENDCHANGE);
 
     if (g_shell.hwndDesktop) {
-        SetWindowPos(g_shell.hwndDesktop, HWND_BOTTOM, 0, 0, screenW, screenH - g_shell.taskbarHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        int deskY = g_shell.taskbarOnTop ? g_shell.taskbarHeight : 0;
+        SetWindowPos(g_shell.hwndDesktop, HWND_BOTTOM, 0, deskY, screenW, screenH - g_shell.taskbarHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
     APPBARDATA abd{}; abd.cbSize = sizeof(abd); abd.hWnd = g_shell.hwndBar;
@@ -443,12 +446,21 @@ void RegisterTaskbarAppBar() {
         SHAppBarMessage(ABM_NEW, &abd);
         g_shell.appBarRegistered = true;
     }
-    abd.uEdge = ABE_BOTTOM;
-    abd.rc = {0, screenH - g_shell.taskbarHeight, screenW, screenH};
-    SHAppBarMessage(ABM_QUERYPOS, &abd);
-    abd.rc.top = abd.rc.bottom - g_shell.taskbarHeight;
-    SHAppBarMessage(ABM_SETPOS, &abd);
-    SetWindowPos(g_shell.hwndBar, HWND_TOPMOST, 0, screenH - g_shell.taskbarHeight, screenW, g_shell.taskbarHeight, SWP_SHOWWINDOW);
+    if (g_shell.taskbarOnTop) {
+        abd.uEdge = ABE_TOP;
+        abd.rc = {0, 0, screenW, g_shell.taskbarHeight};
+        SHAppBarMessage(ABM_QUERYPOS, &abd);
+        abd.rc.bottom = abd.rc.top + g_shell.taskbarHeight;
+        SHAppBarMessage(ABM_SETPOS, &abd);
+        SetWindowPos(g_shell.hwndBar, HWND_TOPMOST, 0, 0, screenW, g_shell.taskbarHeight, SWP_SHOWWINDOW);
+    } else {
+        abd.uEdge = ABE_BOTTOM;
+        abd.rc = {0, screenH - g_shell.taskbarHeight, screenW, screenH};
+        SHAppBarMessage(ABM_QUERYPOS, &abd);
+        abd.rc.top = abd.rc.bottom - g_shell.taskbarHeight;
+        SHAppBarMessage(ABM_SETPOS, &abd);
+        SetWindowPos(g_shell.hwndBar, HWND_TOPMOST, 0, screenH - g_shell.taskbarHeight, screenW, g_shell.taskbarHeight, SWP_SHOWWINDOW);
+    }
 }
 
 void UpdateSystemStatsPill() {
@@ -484,7 +496,16 @@ void UpdateSystemStatsPill() {
 void UpdateTrayStrings(bool forceAll) {
     SYSTEMTIME st{}; GetLocalTime(&st);
     wchar_t tBuf[32]{}, dBuf[32]{};
-    swprintf_s(tBuf, L"%02u:%02u", st.wHour, st.wMinute);
+    if (g_shell.clock12Hour) {
+        WORD hr12 = st.wHour % 12;
+        if (hr12 == 0) hr12 = 12;
+        const wchar_t* ampm = (st.wHour >= 12) ? L"PM" : L"AM";
+        if (g_shell.clockShowSeconds) swprintf_s(tBuf, L"%u:%02u:%02u %s", hr12, st.wMinute, st.wSecond, ampm);
+        else swprintf_s(tBuf, L"%u:%02u %s", hr12, st.wMinute, ampm);
+    } else {
+        if (g_shell.clockShowSeconds) swprintf_s(tBuf, L"%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+        else swprintf_s(tBuf, L"%02u:%02u", st.wHour, st.wMinute);
+    }
     swprintf_s(dBuf, L"%02u/%02u", st.wMonth, st.wDay);
     g_shell.clockText = tBuf;
     g_shell.dateText = dBuf;
@@ -500,7 +521,7 @@ void UpdateTrayStrings(bool forceAll) {
 
 void SyncTaskbarRefreshTimer() {
     if (!g_shell.hwndBar || !IsWindow(g_shell.hwndBar)) return;
-    UINT desired = g_shell.showStatsPill ? 1000 : 2000;
+    UINT desired = (g_shell.showStatsPill || g_shell.clockShowSeconds) ? 1000 : 2000;
     if (desired != g_shell.refreshIntervalMs) {
         g_shell.refreshIntervalMs = desired;
         SetTimer(g_shell.hwndBar, TIMER_REFRESH_ID, desired, nullptr);
@@ -598,6 +619,7 @@ void RebuildTaskbarSlots(bool forceRebuild) {
         L"|" + std::to_wstring(g_shell.trayIconSize) + L"|" + std::to_wstring(g_shell.trayIconGap) +
         L"|" + std::to_wstring(g_shell.fontSizePx) + L"|" + std::to_wstring(g_shell.accentColor) +
         L"|" + std::to_wstring(g_shell.customBgEnabled ? g_shell.customBgColor : 0) +
+        L"|" + std::to_wstring(g_shell.taskbarOnTop) + L"|" + std::to_wstring(g_shell.indicatorStyle) +
         L"|" + std::to_wstring(reinterpret_cast<uintptr_t>(fg)) + L"|" + std::to_wstring(g_shell.pinnedApps.size()) +
         L"|" + std::to_wstring(g_shell.trayIcons.size());
     for (const auto& lw : liveWindows) stateKey += L";" + std::to_wstring(reinterpret_cast<uintptr_t>(lw.hwnd));
@@ -663,8 +685,10 @@ void RebuildTaskbarSlots(bool forceRebuild) {
         if (!seenTrayKeys.insert(dedupKey).second) continue;
         visibleTrayIndices.push_back(i);
     }
+    int clockW = (g_shell.clock12Hour && g_shell.clockShowSeconds) ? 104
+               : ((g_shell.clock12Hour || g_shell.clockShowSeconds) ? 88 : 74);
     int trayRightX = w - 12;
-    if (g_shell.enableTrayFlyouts) trayRightX -= 126;
+    if (g_shell.enableTrayFlyouts) trayRightX -= (clockW + 52);
     int trayAppsW = static_cast<int>(visibleTrayIndices.size()) * trayStep + 6;
     int statsW = g_shell.showStatsPill ? 114 : 0;
     int rightLimit = trayRightX - trayAppsW - statsW;
@@ -797,9 +821,10 @@ void RebuildTaskbarSlots(bool forceRebuild) {
     g_shell.slots.push_back(BarSlot{BarSlotKind::ShowDesktop, {w - 10, 0, w, g_shell.taskbarHeight}, L"Show Desktop"});
 
     if (g_shell.enableTrayFlyouts) {
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayClock, {w - 86, 0, w - 12, g_shell.taskbarHeight}, g_shell.clockText + L" " + g_shell.dateText});
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayVol, {w - 110, 0, w - 86, g_shell.taskbarHeight}, g_shell.volMuted ? L"Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%")});
-        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayNet, {w - 134, 0, w - 110, g_shell.taskbarHeight}, g_shell.netOnline ? L"Open Network Connections" : L"Network: Offline (Click for Connections)"});
+        int clkL = w - 12 - clockW;
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayClock, {clkL, 0, w - 12, g_shell.taskbarHeight}, g_shell.clockText + L" " + g_shell.dateText});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayVol, {clkL - 24, 0, clkL, g_shell.taskbarHeight}, g_shell.volMuted ? L"Muted" : (L"Volume: " + std::to_wstring(g_shell.volPercent) + L"%")});
+        g_shell.slots.push_back(BarSlot{BarSlotKind::TrayNet, {clkL - 48, 0, clkL - 24, g_shell.taskbarHeight}, g_shell.netOnline ? L"Open Network Connections" : L"Network: Offline (Click for Connections)"});
     }
 
     UpdateTaskbarTooltips();
@@ -846,9 +871,11 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
     }
     HDC memDC = g_shell.barBufDC;
 
+    if (!g_shell.hBarBgBrush) RebuildShellThemeBrushes();
     if (g_shell.hBarBgBrush) FillRect(memDC, &rc, g_shell.hBarBgBrush);
     HGDIOBJ oldPen = g_shell.hBorderPen ? SelectObject(memDC, g_shell.hBorderPen) : nullptr;
-    MoveToEx(memDC, 0, 0, nullptr); LineTo(memDC, w, 0);
+    int edgeY = g_shell.taskbarOnTop ? (h - 1) : 0;
+    MoveToEx(memDC, 0, edgeY, nullptr); LineTo(memDC, w, edgeY);
     if (oldPen) SelectObject(memDC, oldPen);
 
     SetBkMode(memDC, TRANSPARENT);
@@ -924,10 +951,22 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
                 }
                 if (s.isRunning) {
                     Gdiplus::SolidBrush ind(s.isActive ? GdipAccent(255) : Gdiplus::Color(255, 138, 152, 174));
-                    float iw = s.isActive ? 22.0f : 11.0f;
-                    Gdiplus::GraphicsPath ip;
-                    AddRoundedRectPath(ip, cx - iw * 0.5f, static_cast<float>(h - 4), iw, 2.8f, 1.4f);
-                    g.FillPath(&ind, &ip);
+                    float iy = g_shell.taskbarOnTop ? 1.2f : static_cast<float>(h - 4);
+                    if (g_shell.indicatorStyle == 1) {
+                        float r = s.isActive ? 2.4f : 1.7f;
+                        float dy = g_shell.taskbarOnTop ? 3.5f : static_cast<float>(h - 3.5f);
+                        g.FillEllipse(&ind, cx - r, dy - r, r * 2.0f, r * 2.0f);
+                    } else if (g_shell.indicatorStyle == 2) {
+                        float iw = static_cast<float>(s.rc.right - s.rc.left - 8);
+                        Gdiplus::GraphicsPath ip;
+                        AddRoundedRectPath(ip, cx - iw * 0.5f, iy, iw, s.isActive ? 2.8f : 2.0f, 1.2f);
+                        g.FillPath(&ind, &ip);
+                    } else {
+                        float iw = s.isActive ? 22.0f : 11.0f;
+                        Gdiplus::GraphicsPath ip;
+                        AddRoundedRectPath(ip, cx - iw * 0.5f, iy, iw, 2.8f, 1.4f);
+                        g.FillPath(&ind, &ip);
+                    }
                 }
             } else if (s.kind == BarSlotKind::TrayApp && s.hIcon) {
                 int tIc = std::clamp<int>(g_shell.trayIconSize, 14, std::min<int>(22, h - 12));
@@ -980,12 +1019,13 @@ void PaintTaskbar(HWND hwnd, HDC hdc) {
                 g.DrawLine(&p, ix, cy - 2.0f, ix + 11.6f, cy - 2.0f);
 
                 SelectObject(memDC, g_shell.hSmallFont);
+                int midY = h / 2;
                 SetTextColor(memDC, RGB(236, 242, 248));
-                RECT tRc{s.rc.left + 19, 5, s.rc.right - 2, 22};
-                RECT dRc{s.rc.left + 19, 22, s.rc.right - 2, 39};
-                DrawTextW(memDC, g_shell.clockText.c_str(), -1, &tRc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+                RECT tRc{s.rc.left + 18, 2, s.rc.right - 2, midY};
+                RECT dRc{s.rc.left + 18, midY, s.rc.right - 2, h - 2};
+                DrawTextW(memDC, g_shell.clockText.c_str(), -1, &tRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SetTextColor(memDC, RGB(155, 168, 185));
-                DrawTextW(memDC, g_shell.dateText.c_str(), -1, &dRc, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(memDC, g_shell.dateText.c_str(), -1, &dRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             } else if (s.kind == BarSlotKind::ShowDesktop) {
                 Gdiplus::Pen p(hovered ? GdipAccent(255) : Gdiplus::Color(255, 62, 74, 94), 1.6f);
                 g.DrawLine(&p, static_cast<float>(s.rc.left), 7.0f, static_cast<float>(s.rc.left), static_cast<float>(h - 7));
@@ -1015,7 +1055,7 @@ void OpenOrToggleStartMenu() {
     startX = std::clamp<int>(startX, 4, maxLeft);
     SetWindowTextW(g_shell.startSearchEdit, L"");
     FilterStartApps(false);
-    TogglePopup(g_shell.hwndStartPopup, startX, barRc.top - 464, 340, 460);
+    TogglePopup(g_shell.hwndStartPopup, startX, ComputePopupYForTaskbar(barRc, 460, 4), 340, 460);
     if (IsWindowVisible(g_shell.hwndStartPopup)) {
         SetFocus(g_shell.startSearchEdit);
     }
@@ -1033,7 +1073,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick) {
             if (!g_shell.shortcutsLoaded && !g_shell.shortcutsLoading) StartAsyncShortcutPreload();
             SetWindowTextW(g_shell.searchEdit, L"");
             FilterQuickSearch();
-            TogglePopup(g_shell.hwndSearchPopup, 48, barRc.top - 344, 384, 344);
+            TogglePopup(g_shell.hwndSearchPopup, 48, ComputePopupYForTaskbar(barRc, 344, 4), 384, 344);
             SetFocus(g_shell.searchEdit);
             break;
         case BarSlotKind::Files:
@@ -1043,7 +1083,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick) {
             HWND fg = GetForegroundWindow();
             if (fg && fg != g_shell.hwndBar && fg != g_shell.hwndClipPopup) g_shell.prevForegroundHwnd = fg;
             RefreshClipListUI();
-            TogglePopup(g_shell.hwndClipPopup, 140, barRc.top - 318, 362, 316);
+            TogglePopup(g_shell.hwndClipPopup, 140, ComputePopupYForTaskbar(barRc, 316, 4), 362, 316);
             SetFocus(g_shell.clipList);
             break;
         }
@@ -1138,7 +1178,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick) {
                 // Anchor directly beside/above the Sound icon (leaving Clock completely clear!)
                 int anchorRight = static_cast<int>(barRc.left) + static_cast<int>(s.rc.right) + 8;
                 int popupX = std::clamp<int>(anchorRight - fw, 8, std::max<int>(8, static_cast<int>(barRc.right) - fw - 8));
-                int popupY = std::max<int>(8, static_cast<int>(barRc.top) - fh - 6);
+                int popupY = ComputePopupYForTaskbar(barRc, fh, 6);
                 TogglePopup(g_shell.hwndVolPopup, popupX, popupY, fw, fh);
                 if (IsWindowVisible(g_shell.hwndVolPopup)) {
                     InvalidateRect(g_shell.hwndVolPopup, nullptr, FALSE);
@@ -1160,7 +1200,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick) {
             } else {
                 SYSTEMTIME st{}; GetLocalTime(&st);
                 g_shell.calYear = st.wYear; g_shell.calMonth = st.wMonth;
-                TogglePopup(g_shell.hwndCalPopup, barRc.right - 270, barRc.top - 252, 265, 248);
+                TogglePopup(g_shell.hwndCalPopup, barRc.right - 270, ComputePopupYForTaskbar(barRc, 248, 4), 265, 248);
                 InvalidateRect(g_shell.hwndCalPopup, nullptr, FALSE);
             }
             break;
@@ -1225,7 +1265,7 @@ bool IsWindowFullscreenOnPrimary(HWND hwnd) {
     // Browsers (Chromium/WebView2/BrowseBai/Edge/Firefox) often keep WS_MAXIMIZE when entering YouTube fullscreen,
     // so only reject maximized windows if work area was not reserved AND client area does not cover the monitor.
     if (IsZoomed(hwnd)) {
-        bool hasWorkMargin = (mi.rcWork.bottom < mi.rcMonitor.bottom - 8);
+        bool hasWorkMargin = (mi.rcWork.bottom < mi.rcMonitor.bottom - 8) || (mi.rcWork.top > mi.rcMonitor.top + 8);
         if (!hasWorkMargin) {
             RECT cr{};
             if (GetClientRect(hwnd, &cr)) {
@@ -1416,8 +1456,8 @@ void PaintAltTabOverlay(HWND hwnd, HDC hdc) {
             bool sel = (i == g_shell.altTabIdx);
             Gdiplus::GraphicsPath gp;
             AddRoundedRectPath(gp, static_cast<float>(ix), static_cast<float>(iy), static_cast<float>(itemW), static_cast<float>(itemH), 10.0f);
-            Gdiplus::SolidBrush fill(sel ? Gdiplus::Color(255, 32, 48, 68) : Gdiplus::Color(255, 24, 29, 40));
-            Gdiplus::Pen border(sel ? GdipAccent(255) : Gdiplus::Color(255, 42, 52, 70), sel ? 2.0f : 1.0f);
+            Gdiplus::SolidBrush fill(sel ? GdipColor(ShellHoverColor(), 255) : GdipColor(ShellSurfaceColor(), 255));
+            Gdiplus::Pen border(sel ? GdipAccent(255) : GdipColor(ShellBorderColor(), 255), sel ? 2.0f : 1.0f);
             g.FillPath(&fill, &gp);
             g.DrawPath(&border, &gp);
 
@@ -1444,10 +1484,10 @@ void PaintAltTabOverlay(HWND hwnd, HDC hdc) {
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(58, 72, 96));
-    HGDIOBJ op = SelectObject(mem, border), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    HGDIOBJ op = g_shell.hBorderPen ? SelectObject(mem, g_shell.hBorderPen) : nullptr;
+    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
     Rectangle(mem, 0, 0, w, h);
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(border);
+    SelectObject(mem, ob); if (op) SelectObject(mem, op);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 }
@@ -2176,7 +2216,7 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
     RECT barRc{}; GetWindowRect(g_shell.hwndBar, &barRc);
     int anchorX = static_cast<int>(barRc.left) + (static_cast<int>(s.rc.left) + static_cast<int>(s.rc.right)) / 2;
     int x = std::clamp<int>(anchorX - totalW / 2, 6, std::max<int>(6, static_cast<int>(barRc.right) - totalW - 6));
-    int y = std::max<int>(6, static_cast<int>(barRc.top) - totalH - 6);
+    int y = ComputePopupYForTaskbar(barRc, totalH, 6);
     SetWindowPos(g_shell.hwndHoverCard, HWND_TOPMOST, x, y, totalW, totalH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     BOOL dwmEnabled = FALSE;
@@ -3058,6 +3098,12 @@ void OpenShellCustomizeDialog() {
 
 void OpenShellTaskbar() {
     if (IsShellTaskbarOpen()) { ShowWindow(g_shell.hwndBar, SW_SHOW); return; }
+    // Never create a second overlapping ShellBaiTaskbar (e.g. from an elevated Hub instance)
+    if (HWND existingBar = FindWindowW(L"ShellBaiTaskbar", nullptr); existingBar && IsWindow(existingBar)) {
+        PostMessageW(existingBar, WM_SHELLBAI_IPC, IPC_RELOAD_CONFIG, 0);
+        ShowWindow(existingBar, SW_SHOWNOACTIVATE);
+        return;
+    }
     InitShellFileIcons();
     ReloadShellConfig();
 
@@ -3081,11 +3127,13 @@ void OpenShellTaskbar() {
         registered = true;
     }
 
-    // Create Desktop wallpaper + icons host only when explorer.exe is not running (full shell mode)
-    if (FindWindowW(L"Progman", nullptr) == nullptr || FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr) {
+    // Create Desktop wallpaper + icons host only when explorer.exe and another DesktopHost are absent
+    if ((FindWindowW(L"Progman", nullptr) == nullptr || FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr) &&
+        FindWindowW(L"ShellBaiDesktopHost", nullptr) == nullptr) {
         int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        int deskY = g_shell.taskbarOnTop ? g_shell.taskbarHeight : 0;
         g_shell.hwndDesktop = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShellBaiDesktopHost", L"",
-            WS_POPUP | WS_VISIBLE, 0, 0, sw, sh - g_shell.taskbarHeight, nullptr, nullptr, hInst, nullptr);
+            WS_POPUP | WS_VISIBLE, 0, deskY, sw, sh - g_shell.taskbarHeight, nullptr, nullptr, hInst, nullptr);
     }
 
     g_shell.hwndBar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"ShellBaiTaskbar", L"ShellBai",

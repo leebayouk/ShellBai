@@ -380,7 +380,7 @@ void StartPopupSlideFadeAnim(HWND popup, int x, int targetY, int w, int h) {
     g_shell.animPopupHwnd = popup;
     g_shell.animX = std::max<int>(0, x);
     g_shell.animTargetY = std::max<int>(0, targetY);
-    g_shell.animStartY = g_shell.animTargetY + 6;
+    g_shell.animStartY = g_shell.taskbarOnTop ? std::max<int>(0, g_shell.animTargetY - 6) : (g_shell.animTargetY + 6);
     g_shell.animW = w;
     g_shell.animH = h;
     QueryPerformanceFrequency(&g_shell.animFreqQpc);
@@ -1874,8 +1874,9 @@ void OpenBuiltInRunDialog() {
 
     int sh = GetSystemMetrics(SM_CYSCREEN);
     const int w = 424, h = 172;
+    int runY = g_shell.taskbarOnTop ? (g_shell.taskbarHeight + 18) : std::max<int>(20, sh - g_shell.taskbarHeight - h - 18);
     g_shell.hwndRunDlg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"ShellBaiRunDialog", L"Run - ShellBai",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 18, std::max<int>(20, sh - g_shell.taskbarHeight - h - 18),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 18, runY,
         w, h, nullptr, nullptr, hInst, nullptr);
     if (g_shell.hwndRunDlg) {
         ForceWindowToForeground(g_shell.hwndRunDlg);
@@ -2097,12 +2098,13 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         for (int i = 0; i < 3; ++i) {
             bool hov = (g_shell.calHoverNav == i);
-            HBRUSH nb = CreateSolidBrush(hov ? RGB(42, 52, 70) : RGB(28, 34, 46));
-            HPEN np = CreatePen(PS_SOLID, 1, hov ? ShellAccentColor() : RGB(48, 58, 76));
-            HGDIOBJ ob = SelectObject(mem, nb), op = SelectObject(mem, np);
-            RoundRect(mem, navRcs[i].left, navRcs[i].top, navRcs[i].right, navRcs[i].bottom, 6, 6);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(nb); DeleteObject(np);
+            HBRUSH nb = hov ? g_shell.hHoverBrush : g_shell.hPopupInput;
+            HPEN np = hov ? g_shell.hAccentPen : g_shell.hBorderPen;
+            if (nb && np) {
+                HGDIOBJ ob = SelectObject(mem, nb), op = SelectObject(mem, np);
+                RoundRect(mem, navRcs[i].left, navRcs[i].top, navRcs[i].right, navRcs[i].bottom, 6, 6);
+                SelectObject(mem, ob); SelectObject(mem, op);
+            }
 
             float cx = (navRcs[i].left + navRcs[i].right) * 0.5f;
             float cy = (navRcs[i].top + navRcs[i].bottom) * 0.5f;

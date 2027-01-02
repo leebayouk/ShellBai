@@ -145,6 +145,7 @@ enum ShellControlId : int {
     IDM_DESK_SIZE_LARGE,
     IDM_DESK_RESET_LAYOUT,
     IDM_DESK_TOGGLE_RECYCLE,
+    IDM_DESK_TOGGLE_ICONS,
     IDM_DESK_EMPTY_RECYCLE,
     IDM_DESK_RENAME,
     IDM_DESK_CUT,
@@ -536,6 +537,11 @@ struct ShellState {
     bool compactTaskbar = false;
     bool showStatsPill = false;
     bool ultraLiteMode = false;
+    bool taskbarOnTop = false;
+    bool clock12Hour = false;
+    bool clockShowSeconds = false;
+    bool showDesktopIcons = true;
+    int indicatorStyle = 0; // 0=Bar, 1=Dot, 2=Full
     int taskbarHeight = 44;
     int themePreset = 0;            // 0=Slate, 1=OLED, 2=Midnight, 3=Graphite, 4=Nord
     COLORREF accentColor = RGB(0, 198, 248);
@@ -639,6 +645,7 @@ extern ShellDarkMenuState g_shellMenu;
 
 // Cross-module shell declarations
 int ComputeTaskbarHeight();
+int ComputePopupYForTaskbar(const RECT& barRc, int popupH, int gap = 4);
 COLORREF ShellBarBgColor();
 COLORREF ShellPopupBgColor();
 COLORREF ShellSurfaceColor();
