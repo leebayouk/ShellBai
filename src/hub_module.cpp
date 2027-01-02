@@ -26,7 +26,7 @@ namespace {
 
 constexpr UINT TIMER_RAM_ID = 1;
 constexpr int HUB_W = 780;
-constexpr int HUB_H = 636;
+constexpr int HUB_H = 684;
 constexpr int TITLEBAR_H = 44;
 
 struct ThemePalette {
@@ -85,6 +85,10 @@ enum class ToggleKey {
     ClipBai,
     RestorePoint,
     VisualBestPerf,
+    CenteredTaskbar,
+    OledTheme,
+    CompactTaskbar,
+    ShowStatsPill,
     TiWorkerManual,
     ManualOptionalSvcs,
     SvcWSearch,
@@ -121,6 +125,7 @@ enum class ActionId {
     OpenExplorer,
     OpenReg,
     OpenBackups,
+    OpenCustomize,
     PreviewShell,
     ApplyBtn,
     RestoreShellBtn,
@@ -213,6 +218,10 @@ void InitToggleDefinitions() {
         {ToggleKey::ClipBai,            L"Modules",  L"ClipBai",         L"ClipBai (Ctrl+Shift+B)",      L"Clipboard history with auto-paste",      nullptr,     true,  true,  0, {}},
         {ToggleKey::RestorePoint,       L"Modules",  L"RestorePoint",    L"System Restore Point",        L"Optional pre-apply Windows checkpoint",  nullptr,     false, false, 0, {}},
         {ToggleKey::VisualBestPerf,     L"Modules",  L"VisualBestPerf",  L"Visual Effects: Best Perf",   L"DWM transparency, Peek & animations off",nullptr,     false, false, 0, {}},
+        {ToggleKey::CenteredTaskbar,    L"Taskbar",  L"CenteredTaskbar", L"Centered Taskbar Icons",      L"Windows 11 style centered app dock",     nullptr,     false, false, 0, {}},
+        {ToggleKey::OledTheme,          L"Taskbar",  L"OledTheme",       L"True OLED Stealth Theme",     L"Pitch-black taskbar, menus & flyouts",   nullptr,     false, false, 0, {}},
+        {ToggleKey::CompactTaskbar,     L"Taskbar",  L"CompactTaskbar",  L"Compact Taskbar (38px)",      L"Slimmer bar height for extra screen",    nullptr,     false, false, 0, {}},
+        {ToggleKey::ShowStatsPill,      L"Taskbar",  L"ShowStatsPill",   L"Taskbar CPU / RAM Pill",      L"Live lightweight stats next to tray",    nullptr,     false, false, 0, {}},
 
         {ToggleKey::TiWorkerManual,     L"Modules",  L"TiWorkerManual",  L"TrustedInstaller Manual",     L"Stops background TiWorker CPU spikes",   nullptr,     false, false, 1, {}},
         {ToggleKey::ManualOptionalSvcs, L"Modules",  L"ManualOptSvcs",   L"Manual-First Optional Svcs",  L"Sets Fax, RemoteRegistry, WbioSrvc",     nullptr,     false, false, 1, {}},
@@ -243,7 +252,7 @@ void LayoutHubGeometry() {
     int leftX = 24, rightX = 402;
     int colW = 354;
     int leftY = 88, rightY = 88;
-    const int leftRowH = 42;
+    const int leftRowH = 38;
     const int rightRowH = 38;
 
     for (auto& t : g_hub.toggles) {
@@ -266,9 +275,10 @@ void LayoutHubGeometry() {
         {ActionId::RestoreShellBtn,    L"Restore Shell",    {274, 62, 378, 84}, false, false},
         {ActionId::RestoreServicesBtn, L"Restore Services", {642, 62, 756, 84}, false, false},
 
-        {ActionId::OpenExplorer,       L"ExplorerBai",   {20,  HUB_H - 46, 114, HUB_H - 14}, false, false},
-        {ActionId::OpenReg,            L"RegBai",        {122, HUB_H - 46, 198, HUB_H - 14}, false, false},
-        {ActionId::OpenBackups,        L"Backups",       {206, HUB_H - 46, 286, HUB_H - 14}, false, false},
+        {ActionId::OpenExplorer,       L"ExplorerBai",   {16,  HUB_H - 46, 108, HUB_H - 14}, false, false},
+        {ActionId::OpenReg,            L"RegBai",        {114, HUB_H - 46, 184, HUB_H - 14}, false, false},
+        {ActionId::OpenBackups,        L"Backups",       {190, HUB_H - 46, 268, HUB_H - 14}, false, false},
+        {ActionId::OpenCustomize,      L"Customize",     {274, HUB_H - 46, 368, HUB_H - 14}, false, false},
         {ActionId::PreviewShell,       L"Preview Shell", {376, HUB_H - 46, 492, HUB_H - 14}, false, false},
         {ActionId::ApplyBtn,           L"Apply Changes", {500, HUB_H - 46, 628, HUB_H - 14}, true,  false},
         {ActionId::RestoreBtn,         L"Restore All",   {636, HUB_H - 46, 760, HUB_H - 14}, false, true },
@@ -1000,7 +1010,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
     DeleteObject(divPen);
 
     // Column cards
-    DrawRoundedRect(mem, {16, 56, 386, 392}, 12, pal.card, pal.cardBorder);
+    DrawRoundedRect(mem, {16, 56, 386, 514}, 12, pal.card, pal.cardBorder);
     DrawRoundedRect(mem, {394, 56, 764, 548}, 12, pal.card, pal.cardBorder);
 
     SelectObject(mem, g_hub.hBoldFont);
@@ -1034,57 +1044,52 @@ void PaintHub(HWND hwnd, HDC hdc) {
         DrawTextW(mem, t.subtitle, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // Live RAM comparison card under left column
-    RECT ramCard{16, 400, 386, 584};
+    // Compact live RAM comparison card under left column (522..632)
+    RECT ramCard{16, 522, 386, 632};
     DrawRoundedRect(mem, ramCard, 10, pal.card, pal.cardBorder);
     wchar_t ramLine[128]{};
     swprintf_s(ramLine, L"Shell RAM: Stock %.0f MB  vs  ShellBai %.1f MB", g_hub.stockMB, g_hub.suiteMB);
     SelectObject(mem, g_hub.hBoldFont);
     SetTextColor(mem, pal.text);
-    RECT rl{28, 412, 374, 432};
+    RECT rl{28, 530, 374, 548};
     DrawTextW(mem, ramLine, -1, &rl, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT track{28, 440, 374, 452};
-    DrawRoundedRect(mem, track, 6, pal.barTrack, pal.barTrack);
+    RECT track{28, 554, 374, 564};
+    DrawRoundedRect(mem, track, 5, pal.barTrack, pal.barTrack);
     double ratio = (g_hub.stockMB > 1.0) ? std::clamp(g_hub.suiteMB / g_hub.stockMB, 0.04, 1.0) : 0.08;
     RECT fill{track.left, track.top, track.left + static_cast<int>((track.right - track.left) * ratio), track.bottom};
-    DrawRoundedRect(mem, fill, 6, pal.accent, pal.accent);
+    DrawRoundedRect(mem, fill, 5, pal.accent, pal.accent);
 
     wchar_t svcLine[128]{};
     swprintf_s(svcLine, L"Service Hosts (svchost.exe) total: %.0f MB", g_hub.svchostMB);
-    SelectObject(mem, g_hub.hBoldFont);
-    SetTextColor(mem, pal.text);
-    RECT rSvc{28, 466, 374, 486};
-    DrawTextW(mem, svcLine, -1, &rSvc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
     SelectObject(mem, g_hub.hSmallFont);
     SetTextColor(mem, pal.muted);
-    RECT rSub{28, 488, 374, 524};
-    DrawTextW(mem, L"Tip: Combine Service Hosts + Trim Extra Diag Services\nreduces svchost RAM after reboot (all reversible).", -1, &rSub, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    RECT rSvc{28, 570, 374, 588};
+    DrawTextW(mem, svcLine, -1, &rSvc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT rKeys{28, 540, 374, 570};
+    RECT rKeys{28, 594, 374, 622};
     DrawRoundedRect(mem, rKeys, 6, pal.barTrack, pal.cardBorder);
     SetTextColor(mem, pal.accent);
-    DrawTextW(mem, L"Win+E Files  |  Win+PrtScn Shot  |  Win+Shift+S Snip", -1, &rKeys, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"Win+E Files | Win+R Run | Win+D Desk | Win+Shift+S Snip", -1, &rKeys, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Compact status strip under right column (shows live progress bar during update)
-    RECT stCard{394, 554, 764, 584};
+    // Status & live update progress card under right column (556..632)
+    RECT stCard{394, 556, 764, 632};
     DrawRoundedRect(mem, stCard, 10, pal.card, pal.cardBorder);
     SelectObject(mem, g_hub.hSmallFont);
     if (g_hub.updating) {
         SetTextColor(mem, pal.text);
-        RECT stTxt{406, 556, 754, 570};
+        RECT stTxt{406, 568, 754, 588};
         DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        RECT pTrack{406, 573, 754, 580};
-        DrawRoundedRect(mem, pTrack, 4, pal.barTrack, pal.barTrack);
+        RECT pTrack{406, 596, 754, 608};
+        DrawRoundedRect(mem, pTrack, 6, pal.barTrack, pal.barTrack);
         int fillW = ((pTrack.right - pTrack.left) * std::clamp<int>(g_hub.updatePercent, 2, 100)) / 100;
-        RECT pFill{pTrack.left, pTrack.top, pTrack.left + std::max<int>(6, fillW), pTrack.bottom};
-        DrawRoundedRect(mem, pFill, 4, pal.accent, pal.accent);
+        RECT pFill{pTrack.left, pTrack.top, pTrack.left + std::max<int>(8, fillW), pTrack.bottom};
+        DrawRoundedRect(mem, pFill, 6, pal.accent, pal.accent);
     } else {
         SetTextColor(mem, pal.muted);
-        RECT stTxt{406, 556, 754, 582};
-        DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT stTxt{406, 564, 754, 624};
+        DrawTextW(mem, g_hub.statusText.c_str(), -1, &stTxt, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
     }
 
     {
@@ -1190,6 +1195,7 @@ void HandleHubButtonClick(HWND hwnd, ActionId id) {
         case ActionId::CloseBtn: DestroyWindow(hwnd); break;
         case ActionId::OpenExplorer: OpenExplorerWindow(); break;
         case ActionId::OpenReg: OpenRegWindow(); break;
+        case ActionId::OpenCustomize: OpenShellCustomizeDialog(); break;
         case ActionId::PreviewShell: OpenShellTaskbar(); break;
         case ActionId::OpenBackups: {
             std::error_code ec;
@@ -1392,6 +1398,9 @@ LRESULT CALLBACK HubWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return HTCLIENT;
         }
 
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) { FreeHubBackBuffer(); TrimProcessWorkingSet(); }
+            return 0;
         case WM_ERASEBKGND:
             return 1;
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ShellBai VERSION 1.0.20 LANGUAGES CXX)
+project(ShellBai VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,7 +8,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(ShellBai WIN32
     src/main.cpp
     src/hub_module.cpp
-    src/shell_module.cpp
+    src/shell/shell_core.cpp
+    src/shell/shell_menus.cpp
+    src/shell/shell_taskbar.cpp
+    src/shell/shell_customize.cpp
     src/explorer_module.cpp
     src/reg_module.cpp
     src/updater.cpp
@@ -16,7 +19,7 @@ add_executable(ShellBai WIN32
     manifests/app.manifest
 )
 
-target_include_directories(ShellBai PRIVATE src resources)
+target_include_directories(ShellBai PRIVATE src src/shell resources)
 
 target_compile_definitions(ShellBai PRIVATE
     UNICODE
@@ -24,7 +27,7 @@ target_compile_definitions(ShellBai PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    SHELLBAI_VERSION_W=L"1.0.20"
+    SHELLBAI_VERSION_W=L"2.0.0"
     SHELLBAI_GITHUB_OWNER_W=L"leebayouk"
     SHELLBAI_GITHUB_REPO_W=L"ShellBai"
 )
@@ -38,6 +41,9 @@ if(MSVC)
     )
     target_link_options(ShellBai PRIVATE
         /MANIFESTUAC:NO
+        /DELAYLOAD:winhttp.dll
+        /DELAYLOAD:bcrypt.dll
+        /DELAYLOAD:comdlg32.dll
         $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
     )
 endif()
@@ -54,8 +60,9 @@ target_link_libraries(ShellBai PRIVATE
     gdi32
     gdiplus
     advapi32
-    wininet
+    iphlpapi
     winhttp
+    delayimp
     dwmapi
     psapi
     bcrypt

@@ -527,6 +527,7 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_SIZE: {
+            if (wp == SIZE_MINIMIZED) { FreeRegBackBuffer(); TrimProcessWorkingSet(); return 0; }
             int w = LOWORD(lp), h = HIWORD(lp);
             if (w <= 0 || h <= 0) return 0;
             int splitX = std::clamp(280, 150, std::max(150, w - 220));

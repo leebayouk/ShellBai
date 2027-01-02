@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"1.0.20"
+#define SHELLBAI_VERSION_W L"2.0.0"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -135,8 +135,36 @@ inline bool IsProcessElevated() {
     return elevated != FALSE;
 }
 
+inline int ScaleDpi(int px, HWND hwnd = nullptr) {
+    UINT dpi = 96;
+    if (HMODULE hUser = GetModuleHandleW(L"user32.dll")) {
+        using fnGetDpiWin = UINT(WINAPI*)(HWND);
+        using fnGetDpiSys = UINT(WINAPI*)();
+        if (hwnd) {
+            if (auto f = reinterpret_cast<fnGetDpiWin>(GetProcAddress(hUser, "GetDpiForWindow"))) dpi = f(hwnd);
+        } else if (auto f = reinterpret_cast<fnGetDpiSys>(GetProcAddress(hUser, "GetDpiForSystem"))) {
+            dpi = f();
+        }
+    }
+    if (dpi == 0) dpi = 96;
+    return MulDiv(px, static_cast<int>(dpi), 96);
+}
+
 inline void TrimProcessWorkingSet() {
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
+inline void SetShellEcoMode(bool enable) {
+    HANDLE hProc = GetCurrentProcess();
+    PROCESS_POWER_THROTTLING_STATE ppts{};
+    ppts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    ppts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    ppts.StateMask = enable ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    SetProcessInformation(hProc, ProcessPowerThrottling, &ppts, sizeof(ppts));
+
+    MEMORY_PRIORITY_INFORMATION mpi{};
+    mpi.MemoryPriority = enable ? MEMORY_PRIORITY_LOW : MEMORY_PRIORITY_NORMAL;
+    SetProcessInformation(hProc, ProcessMemoryPriority, &mpi, sizeof(mpi));
 }
 
 inline void ForceWindowToForeground(HWND hwnd) {
@@ -174,6 +202,7 @@ void OpenHubWindow(bool autoApplyPending = false);
 void OpenShellTaskbar();
 void CloseShellTaskbar();
 void NotifyShellRecycleBinChanged();
+void OpenShellCustomizeDialog();
 void OpenExplorerWindow();
 void OpenExplorerAtPath(const std::wstring& path);
 void OpenRegWindow();
