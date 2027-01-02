@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ShellBai VERSION 2.2.0 LANGUAGES CXX)
+project(ShellBai VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,7 +27,8 @@ target_compile_definitions(ShellBai PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    SHELLBAI_VERSION_W=L"2.2.0"
+    PSAPI_VERSION=2
+    SHELLBAI_VERSION_W=L"2.3.0"
     SHELLBAI_GITHUB_OWNER_W=L"leebayouk"
     SHELLBAI_GITHUB_REPO_W=L"ShellBai"
 )
@@ -37,14 +38,14 @@ if(MSVC)
         /W4
         /permissive-
         /utf-8
-        $<$<CONFIG:Release>:/O2 /Os /GL /Gy>
+        $<$<CONFIG:Release>:/O2 /Os /GL /Gy /Gw>
     )
     target_link_options(ShellBai PRIVATE
         /MANIFESTUAC:NO
         /DELAYLOAD:winhttp.dll
         /DELAYLOAD:bcrypt.dll
         /DELAYLOAD:comdlg32.dll
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF=5>
     )
 endif()
 
@@ -64,7 +65,6 @@ target_link_libraries(ShellBai PRIVATE
     winhttp
     delayimp
     dwmapi
-    psapi
     bcrypt
 )
 
@@ -77,7 +77,8 @@ target_compile_definitions(ShellBaiTests PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    SHELLBAI_VERSION_W=L"2.2.0"
+    PSAPI_VERSION=2
+    SHELLBAI_VERSION_W=L"2.3.0"
 )
 if(MSVC)
     target_compile_options(ShellBaiTests PRIVATE /W4 /permissive- /utf-8)

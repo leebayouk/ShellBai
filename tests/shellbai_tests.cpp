@@ -2,6 +2,7 @@
 
 #include <dwmapi.h>
 #include <iphlpapi.h>
+#include <psapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -67,6 +68,7 @@ int FirstWeekdayRef(int y, int m) {
 }
 
 void TestVersionComparison() {
+    EXPECT_TRUE(IsNewerVer(L"2.3.0", L"2.2.0"));
     EXPECT_TRUE(IsNewerVer(L"2.2.0", L"2.1.3"));
     EXPECT_TRUE(IsNewerVer(L"2.1.3", L"2.1.2"));
     EXPECT_TRUE(IsNewerVer(L"2.1.2", L"2.1.1"));
@@ -126,10 +128,14 @@ void TestDpiAndIniRoundTrip() {
 }
 
 void TestWin32RuntimeSmoke() {
-    // 1. Memory & CPU stat APIs used by Taskbar stats pill & Hub
+    // 1. Memory & CPU stat APIs used by Taskbar stats pill & Hub (using kernel32 PSAPI_VERSION=2)
     MEMORYSTATUSEX ms{sizeof(ms)};
     EXPECT_TRUE(GlobalMemoryStatusEx(&ms) != FALSE);
     EXPECT_TRUE(ms.ullTotalPhys > 0);
+
+    PROCESS_MEMORY_COUNTERS pmc{};
+    EXPECT_TRUE(GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != FALSE);
+    EXPECT_TRUE(pmc.WorkingSetSize > 0);
 
     FILETIME idle{}, kern{}, user{};
     EXPECT_TRUE(GetSystemTimes(&idle, &kern, &user) != FALSE);
@@ -200,7 +206,7 @@ int main() {
     TestWin32RuntimeSmoke();
 
     if (g_failed == 0) {
-        std::printf("[PASS] All ShellBai v2.2.0 unit & Win32 smoke tests passed.\n");
+        std::printf("[PASS] All ShellBai v2.3.0 unit & Win32 smoke tests passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failed);

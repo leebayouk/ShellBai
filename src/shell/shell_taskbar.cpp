@@ -96,10 +96,12 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (!ownerExeLower.empty()) target->ownerExeLower = ownerExeLower;
                         if (hasGuid) { target->hasGuid = true; target->guidItem = data->nid.guidItem; }
                     }
+                    bool visualChanged = (data->dwMessage == NIM_ADD);
                     if (flags & NIF_MESSAGE) target->callbackMsg = data->nid.uCallbackMessage;
                     if ((flags & NIF_STATE) && cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, dwStateMask) + sizeof(DWORD)) {
                         if (data->nid.dwStateMask & NIS_HIDDEN) {
-                            target->hidden = (data->nid.dwState & NIS_HIDDEN) != 0;
+                            bool newHid = (data->nid.dwState & NIS_HIDDEN) != 0;
+                            if (newHid != target->hidden) { target->hidden = newHid; visualChanged = true; }
                         }
                     }
                     if (flags & NIF_ICON) {
@@ -118,13 +120,15 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (copy) {
                                 if (target->hIcon) DestroyIcon(target->hIcon);
                                 target->hIcon = copy;
+                                visualChanged = true;
                             }
                         } else if (data->dwMessage == NIM_MODIFY) {
-                            if (target->hIcon) { DestroyIcon(target->hIcon); target->hIcon = nullptr; }
+                            if (target->hIcon) { DestroyIcon(target->hIcon); target->hIcon = nullptr; visualChanged = true; }
                         }
                     }
                     if ((flags & NIF_TIP) && cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, szTip) + 128) {
-                        target->tip.assign(data->nid.szTip, wcsnlen(data->nid.szTip, 128));
+                        std::wstring nextTip(data->nid.szTip, wcsnlen(data->nid.szTip, 128));
+                        if (nextTip != target->tip) { target->tip = std::move(nextTip); visualChanged = true; }
                     }
                     if ((flags & NIF_INFO) && cds->cbData >= offsetof(ShellTrayData, nid) + offsetof(ShellNotifyIconData32W, szInfoTitle) + 128) {
                         std::wstring infoBody(data->nid.szInfo, wcsnlen(data->nid.szInfo, 256));
@@ -134,7 +138,9 @@ LRESULT CALLBACK TrayHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             ShowBriefToast(infoBody, infoTitle);
                         }
                     }
-                    RebuildTaskbarSlots(true);
+                    if (visualChanged && !g_shell.hiddenForFullscreen) {
+                        RebuildTaskbarSlots(true);
+                    }
                     return TRUE;
                 }
             }
@@ -1697,9 +1703,7 @@ void PaintVolOsd(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_shell.volOsdBufDC;
 
-    HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
 
     if (g_shell.volOsdMediaMode) {
         Gdiplus::Graphics g(mem);
@@ -1713,10 +1717,10 @@ void PaintVolOsd(HWND hwnd, HDC hdc) {
         SetTextColor(mem, RGB(236, 242, 248));
         RECT tr{46, 0, w - 14, h};
         DrawTextW(mem, g_shell.volOsdMediaLabel.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        HPEN bd = CreatePen(PS_SOLID, 1, RGB(52, 66, 88));
-        HGDIOBJ op = SelectObject(mem, bd), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        HGDIOBJ op = g_shell.hBorderPen ? SelectObject(mem, g_shell.hBorderPen) : nullptr;
+        HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
         Rectangle(mem, 0, 0, w, h);
-        SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(bd);
+        SelectObject(mem, ob); if (op) SelectObject(mem, op);
         BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
         return;
     }
@@ -1776,10 +1780,10 @@ void PaintVolOsd(HWND hwnd, HDC hdc) {
     RECT numRc{w - 46, 0, w - 10, h};
     DrawTextW(mem, lbl.c_str(), -1, &numRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    HPEN bd = CreatePen(PS_SOLID, 1, RGB(52, 66, 88));
-    HGDIOBJ op = SelectObject(mem, bd), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    HGDIOBJ op = g_shell.hBorderPen ? SelectObject(mem, g_shell.hBorderPen) : nullptr;
+    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
     Rectangle(mem, 0, 0, w, h);
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(bd);
+    SelectObject(mem, ob); if (op) SelectObject(mem, op);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 }
@@ -2051,9 +2055,7 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_shell.hoverBufDC;
 
-    HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
 
     SetBkMode(mem, TRANSPARENT);
     {
@@ -2443,6 +2445,21 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_CLIPBOARDUPDATE: SetTimer(hwnd, TIMER_CLIP_DEFER_ID, 150, nullptr); return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                ReleaseCachedAudioEndpoint();
+                UpdateTrayStrings(true);
+                RegisterTaskbarAppBar();
+                RebuildTaskbarSlots(true);
+            }
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp) {
+                if (g_shell.hKbHook) { UnhookWindowsHookEx(g_shell.hKbHook); g_shell.hKbHook = nullptr; }
+                if (g_shell.hFgHook) { UnhookWinEvent(g_shell.hFgHook); g_shell.hFgHook = nullptr; }
+                SetShellEcoMode(false);
+            }
+            return 0;
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
             RebuildShellFonts();

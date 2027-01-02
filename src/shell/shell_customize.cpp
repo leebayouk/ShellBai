@@ -205,9 +205,8 @@ void PaintCustomizeWindow(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_cust.bufDC;
 
-    HBRUSH bgBr = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bgBr);
-    DeleteObject(bgBr);
+    if (!g_shell.hPopupBg) RebuildShellThemeBrushes();
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
 
     SetBkMode(mem, TRANSPARENT);
     {

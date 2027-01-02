@@ -173,6 +173,13 @@ struct ExplorerState {
     HFONT hSmallFont = nullptr;
     HBRUSH hBgBrush = nullptr;
     HBRUSH hEditBrush = nullptr;
+    HBRUSH hHoverBrush = nullptr;
+    HBRUSH hAccentBrush = nullptr;
+    HBRUSH hToggleBrush = nullptr;
+    HPEN hBorderPen = nullptr;
+    HPEN hBgPen = nullptr;
+    HPEN hHoverPen = nullptr;
+    HPEN hAccentPen = nullptr;
     HIMAGELIST hSysImageList = nullptr;
     HIMAGELIST hThumbImageList = nullptr;
     std::unordered_map<std::wstring, int> thumbIndexMap;
@@ -616,11 +623,28 @@ struct ImageViewerState {
     int panOrigY = 0;
     std::vector<ViewerBtn> btns;
     int hoverBtn = -1;
+    HDC bufDC = nullptr;
+    HBITMAP bufBmp = nullptr;
+    HGDIOBJ bufOld = nullptr;
+    int bufW = 0;
+    int bufH = 0;
 };
 
 ImageViewerState g_viewer;
 
+void FreeImageViewerBackBuffer() {
+    if (g_viewer.bufDC) {
+        if (g_viewer.bufOld) SelectObject(g_viewer.bufDC, g_viewer.bufOld);
+        DeleteDC(g_viewer.bufDC);
+        g_viewer.bufDC = nullptr;
+        g_viewer.bufOld = nullptr;
+    }
+    if (g_viewer.bufBmp) { DeleteObject(g_viewer.bufBmp); g_viewer.bufBmp = nullptr; }
+    g_viewer.bufW = g_viewer.bufH = 0;
+}
+
 void CloseImageViewer() {
+    FreeImageViewerBackBuffer();
     if (g_viewer.hwndTip && IsWindow(g_viewer.hwndTip)) { DestroyWindow(g_viewer.hwndTip); g_viewer.hwndTip = nullptr; }
     if (g_viewer.hwnd && IsWindow(g_viewer.hwnd)) { DestroyWindow(g_viewer.hwnd); g_viewer.hwnd = nullptr; }
     g_viewer.bmp.reset();
@@ -712,24 +736,27 @@ void PaintImageViewer(HWND hwnd, HDC hdc) {
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP hBuf = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, hBuf);
+    if (!g_viewer.bufDC || g_viewer.bufW != w || g_viewer.bufH != h) {
+        FreeImageViewerBackBuffer();
+        g_viewer.bufDC = CreateCompatibleDC(hdc);
+        g_viewer.bufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_viewer.bufOld = SelectObject(g_viewer.bufDC, g_viewer.bufBmp);
+        g_viewer.bufW = w;
+        g_viewer.bufH = h;
+    }
+    HDC mem = g_viewer.bufDC;
 
-    HBRUSH bg = CreateSolidBrush(RGB(14, 17, 23));
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_exp.hBgBrush) FillRect(mem, &rc, g_exp.hBgBrush);
 
     const int barH = 42;
     RECT topRc{0, 0, w, barH};
-    HBRUSH topBr = CreateSolidBrush(COL_SURFACE);
-    FillRect(mem, &topRc, topBr);
-    DeleteObject(topBr);
+    if (g_exp.hEditBrush) FillRect(mem, &topRc, g_exp.hEditBrush);
 
-    HPEN sep = CreatePen(PS_SOLID, 1, COL_BORDER);
-    HGDIOBJ oldP = SelectObject(mem, sep);
-    MoveToEx(mem, 0, barH, nullptr); LineTo(mem, w, barH);
-    SelectObject(mem, oldP); DeleteObject(sep);
+    if (g_exp.hBorderPen) {
+        HGDIOBJ oldP = SelectObject(mem, g_exp.hBorderPen);
+        MoveToEx(mem, 0, barH, nullptr); LineTo(mem, w, barH);
+        SelectObject(mem, oldP);
+    }
 
     {
         Gdiplus::Graphics g(mem);
@@ -766,12 +793,13 @@ void PaintImageViewer(HWND hwnd, HDC hdc) {
         for (size_t i = 0; i < g_viewer.btns.size(); ++i) {
             const auto& b = g_viewer.btns[i];
             bool hov = (static_cast<int>(i) == g_viewer.hoverBtn);
-            HBRUSH br = CreateSolidBrush(hov ? COL_SURFACE_HOVER : COL_BG);
-            HPEN pn = CreatePen(PS_SOLID, 1, hov ? COL_ACCENT : COL_BORDER);
-            HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pn);
-            RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(br); DeleteObject(pn);
+            HBRUSH br = hov ? g_exp.hHoverBrush : g_exp.hBgBrush;
+            HPEN pn = hov ? g_exp.hAccentPen : g_exp.hBorderPen;
+            if (br && pn) {
+                HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pn);
+                RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+                SelectObject(mem, ob); SelectObject(mem, op);
+            }
 
             float cx = (b.rc.left + b.rc.right) * 0.5f;
             float cy = (b.rc.top + b.rc.bottom) * 0.5f;
@@ -816,9 +844,6 @@ void PaintImageViewer(HWND hwnd, HDC hdc) {
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(hBuf);
-    DeleteDC(mem);
 }
 
 LRESULT CALLBACK ImageViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -834,6 +859,7 @@ LRESULT CALLBACK ImageViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) { FreeImageViewerBackBuffer(); TrimProcessWorkingSet(); return 0; }
             LayoutViewerButtons(LOWORD(lp));
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1205,9 +1231,7 @@ void PaintThisPcView(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_exp.thisPcBufDC;
 
-    HBRUSH bgBr = CreateSolidBrush(COL_BG);
-    FillRect(mem, &rc, bgBr);
-    DeleteObject(bgBr);
+    if (g_exp.hBgBrush) FillRect(mem, &rc, g_exp.hBgBrush);
 
     int maxScroll = std::max<int>(0, g_exp.thisPcContentH - h);
     g_exp.thisPcScrollY = std::clamp<int>(g_exp.thisPcScrollY, 0, maxScroll);
@@ -2681,9 +2705,7 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_exp.chromeBufDC;
 
-    HBRUSH bg = CreateSolidBrush(COL_BG);
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_exp.hBgBrush) FillRect(mem, &rc, g_exp.hBgBrush);
 
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_exp.hSmallFont);
@@ -2697,18 +2719,17 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
             const auto& t = g_exp.tabs[i];
             bool active = (static_cast<int>(i) == g_exp.activeTab);
             bool hov = (static_cast<int>(i) == g_exp.hoverTab);
-            HBRUSH tb = CreateSolidBrush(active ? COL_SURFACE : (hov ? COL_SURFACE_HOVER : COL_BG));
-            HPEN tp = CreatePen(PS_SOLID, 1, active ? COL_BORDER : COL_BG);
-            HGDIOBJ ob = SelectObject(mem, tb), op = SelectObject(mem, tp);
-            RoundRect(mem, t.rc.left, t.rc.top, t.rc.right, t.rc.bottom, 6, 6);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(tb); DeleteObject(tp);
+            HBRUSH tb = active ? g_exp.hEditBrush : (hov ? g_exp.hHoverBrush : g_exp.hBgBrush);
+            HPEN tp = active ? g_exp.hBorderPen : g_exp.hBgPen;
+            if (tb && tp) {
+                HGDIOBJ ob = SelectObject(mem, tb), op = SelectObject(mem, tp);
+                RoundRect(mem, t.rc.left, t.rc.top, t.rc.right, t.rc.bottom, 6, 6);
+                SelectObject(mem, ob); SelectObject(mem, op);
+            }
 
-            if (active) {
-                HBRUSH ac = CreateSolidBrush(COL_ACCENT);
+            if (active && g_exp.hAccentBrush) {
                 RECT line{t.rc.left + 8, t.rc.bottom - 2, t.rc.right - 8, t.rc.bottom};
-                FillRect(mem, &line, ac);
-                DeleteObject(ac);
+                FillRect(mem, &line, g_exp.hAccentBrush);
             }
 
             SetTextColor(mem, active ? COL_TEXT : COL_MUTED);
@@ -2728,12 +2749,13 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
             const auto& b = g_exp.navBtns[i];
             bool hov = (static_cast<int>(i) == g_exp.hoverNav) && b.enabled;
             bool activeToggle = (b.id == NavBtnId::Hidden && g_exp.showHidden) || (b.id == NavBtnId::ViewMode && g_exp.thumbView);
-            HBRUSH br = CreateSolidBrush(hov ? COL_SURFACE_HOVER : (activeToggle ? RGB(26, 48, 66) : COL_SURFACE));
-            HPEN pen = CreatePen(PS_SOLID, 1, activeToggle ? COL_ACCENT : (hov ? RGB(68, 84, 108) : COL_BORDER));
-            HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
-            RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(br); DeleteObject(pen);
+            HBRUSH br = hov ? g_exp.hHoverBrush : (activeToggle ? g_exp.hToggleBrush : g_exp.hEditBrush);
+            HPEN pen = activeToggle ? g_exp.hAccentPen : (hov ? g_exp.hHoverPen : g_exp.hBorderPen);
+            if (br && pen) {
+                HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
+                RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+                SelectObject(mem, ob); SelectObject(mem, op);
+            }
 
             float cx = (b.rc.left + b.rc.right) * 0.5f;
             float cy = (b.rc.top + b.rc.bottom) * 0.5f;
@@ -2827,10 +2849,8 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
         }
     }
 
-    HBRUSH inBr = CreateSolidBrush(COL_SURFACE);
-    HPEN borderPen = CreatePen(PS_SOLID, 1, COL_BORDER);
-    HGDIOBJ ob2 = SelectObject(mem, inBr);
-    HGDIOBJ op2 = SelectObject(mem, borderPen);
+    HGDIOBJ ob2 = g_exp.hEditBrush ? SelectObject(mem, g_exp.hEditBrush) : nullptr;
+    HGDIOBJ op2 = g_exp.hBorderPen ? SelectObject(mem, g_exp.hBorderPen) : nullptr;
     if (g_exp.addrFrameRc.right > g_exp.addrFrameRc.left) {
         RoundRect(mem, g_exp.addrFrameRc.left, g_exp.addrFrameRc.top, g_exp.addrFrameRc.right, g_exp.addrFrameRc.bottom, 6, 6);
         if (!g_exp.editingAddress && !g_exp.crumbs.empty()) {
@@ -2862,28 +2882,21 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
         RoundRect(mem, g_exp.searchFrameRc.left, g_exp.searchFrameRc.top, g_exp.searchFrameRc.right, g_exp.searchFrameRc.bottom, 6, 6);
     }
     SelectObject(mem, GetStockObject(NULL_BRUSH));
-    DeleteObject(inBr);
 
     int contentH = std::max<int>(50, h - EXP_CONTENT_Y - EXP_STATUS_H - 4);
     int paneBottom = EXP_CONTENT_Y + contentH;
 
     RECT treeCorner{g_exp.splitterX - 10, paneBottom - 10, g_exp.splitterX, paneBottom};
-    HBRUSH tcBr = CreateSolidBrush(COL_SURFACE);
-    FillRect(mem, &treeCorner, tcBr);
-    DeleteObject(tcBr);
+    if (g_exp.hEditBrush) FillRect(mem, &treeCorner, g_exp.hEditBrush);
 
     RECT listCorner{w - 15, paneBottom - 10, w - 5, paneBottom};
-    HBRUSH lcBr = CreateSolidBrush(COL_BG);
-    FillRect(mem, &listCorner, lcBr);
-    DeleteObject(lcBr);
+    if (g_exp.hBgBrush) FillRect(mem, &listCorner, g_exp.hBgBrush);
 
     Rectangle(mem, 4, EXP_CONTENT_Y - 1, g_exp.splitterX + 1, paneBottom + 1);
     Rectangle(mem, g_exp.splitterX + 4, EXP_CONTENT_Y - 1, w - 4, paneBottom + 1);
 
     RECT stRc{0, h - EXP_STATUS_H, w, h};
-    HBRUSH stBr = CreateSolidBrush(COL_SURFACE);
-    FillRect(mem, &stRc, stBr);
-    DeleteObject(stBr);
+    if (g_exp.hEditBrush) FillRect(mem, &stRc, g_exp.hEditBrush);
     MoveToEx(mem, 0, h - EXP_STATUS_H, nullptr);
     LineTo(mem, w, h - EXP_STATUS_H);
 
@@ -2897,9 +2910,8 @@ void PaintExplorerChrome(HWND hwnd, HDC hdc) {
     DrawTextW(mem, g_exp.statusMid.c_str(), -1, &s1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     DrawTextW(mem, g_exp.statusRight.c_str(), -1, &s2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    SelectObject(mem, ob2);
-    SelectObject(mem, op2);
-    DeleteObject(borderPen);
+    if (ob2) SelectObject(mem, ob2);
+    if (op2) SelectObject(mem, op2);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 }
@@ -3387,6 +3399,13 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ApplyDarkModeToWindow(hwnd);
             g_exp.hBgBrush = CreateSolidBrush(COL_BG);
             g_exp.hEditBrush = CreateSolidBrush(COL_SURFACE);
+            g_exp.hHoverBrush = CreateSolidBrush(COL_SURFACE_HOVER);
+            g_exp.hAccentBrush = CreateSolidBrush(COL_ACCENT);
+            g_exp.hToggleBrush = CreateSolidBrush(RGB(26, 48, 66));
+            g_exp.hBorderPen = CreatePen(PS_SOLID, 1, COL_BORDER);
+            g_exp.hBgPen = CreatePen(PS_SOLID, 1, COL_BG);
+            g_exp.hHoverPen = CreatePen(PS_SOLID, 1, RGB(68, 84, 108));
+            g_exp.hAccentPen = CreatePen(PS_SOLID, 1, COL_ACCENT);
             HINSTANCE hInst = GetModuleHandleW(nullptr);
 
             NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
@@ -3878,8 +3897,10 @@ LRESULT CALLBACK ExplorerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g_exp.hFont) { DeleteObject(g_exp.hFont); g_exp.hFont = nullptr; }
             if (g_exp.hSmallFont && g_exp.hSmallFont != g_exp.hFont) { DeleteObject(g_exp.hSmallFont); g_exp.hSmallFont = nullptr; }
-            if (g_exp.hBgBrush) { DeleteObject(g_exp.hBgBrush); g_exp.hBgBrush = nullptr; }
-            if (g_exp.hEditBrush) { DeleteObject(g_exp.hEditBrush); g_exp.hEditBrush = nullptr; }
+            auto freeExpGdi = [](auto& obj) { if (obj) { DeleteObject(obj); obj = nullptr; } };
+            freeExpGdi(g_exp.hBgBrush); freeExpGdi(g_exp.hEditBrush); freeExpGdi(g_exp.hHoverBrush);
+            freeExpGdi(g_exp.hAccentBrush); freeExpGdi(g_exp.hToggleBrush);
+            freeExpGdi(g_exp.hBorderPen); freeExpGdi(g_exp.hBgPen); freeExpGdi(g_exp.hHoverPen); freeExpGdi(g_exp.hAccentPen);
             KillTimer(hwnd, TIMER_EXP_WATCH_DEBOUNCE);
             StopDirWatcher();
             ResetThumbCache();

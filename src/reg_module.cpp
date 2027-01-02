@@ -75,6 +75,9 @@ struct RegState {
     HFONT hSmallFont = nullptr;
     HBRUSH hBgBrush = nullptr;
     HBRUSH hEditBrush = nullptr;
+    HBRUSH hHoverBrush = nullptr;
+    HPEN hBorderPen = nullptr;
+    HPEN hHoverPen = nullptr;
 
     HKEY currentRoot = nullptr;
     std::wstring currentSubPath;
@@ -344,9 +347,7 @@ void PaintRegChrome(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_reg.bufDC;
 
-    HBRUSH bg = CreateSolidBrush(COL_BG);
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_reg.hBgBrush) FillRect(mem, &rc, g_reg.hBgBrush);
 
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, g_reg.hSmallFont);
@@ -359,12 +360,13 @@ void PaintRegChrome(HWND hwnd, HDC hdc) {
         for (size_t i = 0; i < g_reg.buttons.size(); ++i) {
             const auto& b = g_reg.buttons[i];
             bool hov = (static_cast<int>(i) == g_reg.hoverBtn);
-            HBRUSH br = CreateSolidBrush(hov ? COL_HOVER : COL_SURFACE);
-            HPEN pen = CreatePen(PS_SOLID, 1, hov ? RGB(72, 88, 114) : COL_BORDER);
-            HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
-            RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
-            SelectObject(mem, ob); SelectObject(mem, op);
-            DeleteObject(br); DeleteObject(pen);
+            HBRUSH br = hov ? g_reg.hHoverBrush : g_reg.hEditBrush;
+            HPEN pen = hov ? g_reg.hHoverPen : g_reg.hBorderPen;
+            if (br && pen) {
+                HGDIOBJ ob = SelectObject(mem, br), op = SelectObject(mem, pen);
+                RoundRect(mem, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, 6, 6);
+                SelectObject(mem, ob); SelectObject(mem, op);
+            }
 
             float cx = (b.rc.left + b.rc.right) * 0.5f;
             float cy = (b.rc.top + b.rc.bottom) * 0.5f;
@@ -428,13 +430,12 @@ void PaintRegChrome(HWND hwnd, HDC hdc) {
     }
 
     RECT stRc{0, h - REG_STATUS_H, w, h};
-    HBRUSH stBr = CreateSolidBrush(COL_SURFACE);
-    FillRect(mem, &stRc, stBr);
-    DeleteObject(stBr);
-    HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-    HGDIOBJ op = SelectObject(mem, pen);
-    MoveToEx(mem, 0, h - REG_STATUS_H, nullptr); LineTo(mem, w, h - REG_STATUS_H);
-    SelectObject(mem, op); DeleteObject(pen);
+    if (g_reg.hEditBrush) FillRect(mem, &stRc, g_reg.hEditBrush);
+    if (g_reg.hBorderPen) {
+        HGDIOBJ op = SelectObject(mem, g_reg.hBorderPen);
+        MoveToEx(mem, 0, h - REG_STATUS_H, nullptr); LineTo(mem, w, h - REG_STATUS_H);
+        SelectObject(mem, op);
+    }
 
     SetTextColor(mem, COL_MUTED);
     RECT stTxt{10, h - REG_STATUS_H, w - 10, h};
@@ -450,6 +451,9 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ApplyDarkModeToWindow(hwnd);
             g_reg.hBgBrush = CreateSolidBrush(COL_BG);
             g_reg.hEditBrush = CreateSolidBrush(COL_SURFACE);
+            g_reg.hHoverBrush = CreateSolidBrush(COL_HOVER);
+            g_reg.hBorderPen = CreatePen(PS_SOLID, 1, COL_BORDER);
+            g_reg.hHoverPen = CreatePen(PS_SOLID, 1, RGB(72, 88, 114));
             HINSTANCE hInst = GetModuleHandleW(nullptr);
 
             NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
@@ -696,6 +700,9 @@ LRESULT CALLBACK RegWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_reg.hSmallFont && g_reg.hSmallFont != g_reg.hFont) { DeleteObject(g_reg.hSmallFont); g_reg.hSmallFont = nullptr; }
             if (g_reg.hBgBrush) { DeleteObject(g_reg.hBgBrush); g_reg.hBgBrush = nullptr; }
             if (g_reg.hEditBrush) { DeleteObject(g_reg.hEditBrush); g_reg.hEditBrush = nullptr; }
+            if (g_reg.hHoverBrush) { DeleteObject(g_reg.hHoverBrush); g_reg.hHoverBrush = nullptr; }
+            if (g_reg.hBorderPen) { DeleteObject(g_reg.hBorderPen); g_reg.hBorderPen = nullptr; }
+            if (g_reg.hHoverPen) { DeleteObject(g_reg.hHoverPen); g_reg.hHoverPen = nullptr; }
             g_reg.values.clear(); g_reg.values.shrink_to_fit();
             FreeRegBackBuffer();
             if (g_reg.hwndTooltip && IsWindow(g_reg.hwndTooltip)) { DestroyWindow(g_reg.hwndTooltip); g_reg.hwndTooltip = nullptr; }

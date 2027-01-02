@@ -9,7 +9,7 @@
 #include "resource.h"
 
 #ifndef SHELLBAI_VERSION_W
-#define SHELLBAI_VERSION_W L"2.2.0"
+#define SHELLBAI_VERSION_W L"2.3.0"
 #endif
 
 #ifndef SHELLBAI_GITHUB_OWNER_W
@@ -166,15 +166,21 @@ inline void TrimProcessWorkingSet() {
 
 inline void SetShellEcoMode(bool enable) {
     HANDLE hProc = GetCurrentProcess();
+    DWORD throttleMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    throttleMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
     PROCESS_POWER_THROTTLING_STATE ppts{};
     ppts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    ppts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    ppts.StateMask = enable ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    ppts.ControlMask = throttleMask;
+    ppts.StateMask = enable ? throttleMask : 0;
     SetProcessInformation(hProc, ProcessPowerThrottling, &ppts, sizeof(ppts));
 
     MEMORY_PRIORITY_INFORMATION mpi{};
     mpi.MemoryPriority = enable ? MEMORY_PRIORITY_LOW : MEMORY_PRIORITY_NORMAL;
     SetProcessInformation(hProc, ProcessMemoryPriority, &mpi, sizeof(mpi));
+
+    SetPriorityClass(hProc, enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
 }
 
 inline void ForceWindowToForeground(HWND hwnd) {

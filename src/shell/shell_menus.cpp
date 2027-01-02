@@ -599,13 +599,10 @@ void PaintStartMenu(HWND hwnd, HDC hdc) {
         for (size_t i = 0; i < g_shell.startRail.size(); ++i) {
             const auto& rb = g_shell.startRail[i];
             bool hov = (static_cast<int>(i) == g_shell.startHoverRail);
-            if (hov) {
-                HBRUSH hb = CreateSolidBrush(RGB(34, 44, 60));
-                HPEN hp = CreatePen(PS_SOLID, 1, RGB(52, 66, 88));
-                HGDIOBJ ob = SelectObject(mem, hb), op = SelectObject(mem, hp);
+            if (hov && g_shell.hHoverBrush && g_shell.hBorderPen) {
+                HGDIOBJ ob = SelectObject(mem, g_shell.hHoverBrush), op = SelectObject(mem, g_shell.hBorderPen);
                 RoundRect(mem, rb.rc.left + 3, rb.rc.top + 2, rb.rc.right - 3, rb.rc.bottom - 2, 10, 10);
                 SelectObject(mem, ob); SelectObject(mem, op);
-                DeleteObject(hb); DeleteObject(hp);
             }
             float cx = (rb.rc.left + rb.rc.right) * 0.5f;
             float cy = (rb.rc.top + rb.rc.bottom) * 0.5f;
@@ -1281,9 +1278,7 @@ void PaintVolumeFlyout(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_shell.volBufDC;
 
-    HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
 
     int devOff = g_shell.audioDevices.empty() ? 0 : 30;
     SetBkMode(mem, TRANSPARENT);
@@ -1404,10 +1399,11 @@ void PaintVolumeFlyout(HWND hwnd, HDC hdc) {
 
         const int appBaseY = devOff + 108;
         if (!g_shell.audioSessions.empty()) {
-            HPEN sep = CreatePen(PS_SOLID, 1, RGB(38, 46, 62));
-            HGDIOBJ osp = SelectObject(mem, sep);
-            MoveToEx(mem, 12, appBaseY - 2, nullptr); LineTo(mem, w - 12, appBaseY - 2);
-            SelectObject(mem, osp); DeleteObject(sep);
+            if (g_shell.hBorderPen) {
+                HGDIOBJ osp = SelectObject(mem, g_shell.hBorderPen);
+                MoveToEx(mem, 12, appBaseY - 2, nullptr); LineTo(mem, w - 12, appBaseY - 2);
+                SelectObject(mem, osp);
+            }
 
             SelectObject(mem, g_shell.hSmallFont);
             SetTextColor(mem, ShellAccentColor());
@@ -1445,10 +1441,10 @@ void PaintVolumeFlyout(HWND hwnd, HDC hdc) {
         }
     }
 
-    HPEN bd = CreatePen(PS_SOLID, 1, ShellBorderColor());
-    HGDIOBJ op = SelectObject(mem, bd), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    HGDIOBJ op = g_shell.hBorderPen ? SelectObject(mem, g_shell.hBorderPen) : nullptr;
+    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
     Rectangle(mem, 0, 0, w, h);
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(bd);
+    SelectObject(mem, ob); if (op) SelectObject(mem, op);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 }
@@ -2072,9 +2068,7 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
     }
     HDC mem = g_shell.calBufDC;
 
-    HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
-    FillRect(mem, &rc, bg);
-    DeleteObject(bg);
+    if (g_shell.hPopupBg) FillRect(mem, &rc, g_shell.hPopupBg);
 
     SetBkMode(mem, TRANSPARENT);
 
@@ -2128,10 +2122,11 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
     SelectObject(mem, g_shell.hSmallFont);
 
     // Divider
-    HPEN dp = CreatePen(PS_SOLID, 1, RGB(38, 46, 60));
-    HGDIOBJ odp = SelectObject(mem, dp);
-    MoveToEx(mem, 10, 40, nullptr); LineTo(mem, w - 10, 40);
-    SelectObject(mem, odp); DeleteObject(dp);
+    if (g_shell.hBorderPen) {
+        HGDIOBJ odp = SelectObject(mem, g_shell.hBorderPen);
+        MoveToEx(mem, 10, 40, nullptr); LineTo(mem, w - 10, 40);
+        SelectObject(mem, odp);
+    }
 
     // Day-of-week labels
     static const wchar_t* dows[7] = {L"Su", L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa"};
@@ -2177,10 +2172,10 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
         DrawTextW(mem, dStr.c_str(), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    HPEN border = CreatePen(PS_SOLID, 1, ShellBorderColor());
-    HGDIOBJ op = SelectObject(mem, border), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    HGDIOBJ op = g_shell.hBorderPen ? SelectObject(mem, g_shell.hBorderPen) : nullptr;
+    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
     Rectangle(mem, 0, 0, w, h);
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(border);
+    SelectObject(mem, ob); if (op) SelectObject(mem, op);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 }
