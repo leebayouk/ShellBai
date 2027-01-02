@@ -21,8 +21,11 @@ jobs:
       - name: Configure CMake (x64)
         run: cmake -B build -A x64
 
-      - name: Build Release Binary
+      - name: Build Release Binary & Tests
         run: cmake --build build --config Release --parallel
+
+      - name: Run Automated Unit & Win32 Smoke Tests (CTest)
+        run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Package Release Assets
         shell: pwsh

@@ -68,6 +68,7 @@ constexpr UINT WM_SHELLBAI_SNAP = WM_APP + 112;
 constexpr UINT WM_SHELLBAI_SHCHANGE = WM_APP + 113;
 constexpr UINT WM_SHELLBAI_MEDIA_KEY = WM_APP + 114;
 constexpr UINT WM_SHELLBAI_ACTIVATE_HWND = WM_APP + 115;
+constexpr UINT WM_SHELLBAI_POWER_DLG = WM_APP + 116;
 constexpr PROPERTYKEY kPkeyAppUserModelId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
 
 enum ShellControlId : int {
@@ -90,6 +91,9 @@ enum ShellControlId : int {
     ID_RUN_OK,
     ID_RUN_BROWSE,
     ID_RUN_CANCEL,
+    ID_POWER_COMBO = 5221,
+    ID_POWER_OK,
+    ID_POWER_CANCEL,
 
     IDM_BAR_TASKMGR = 6001,
     IDM_BAR_HUB,
@@ -346,6 +350,11 @@ struct ShellState {
     HWND runAdminChk = nullptr;
     HBRUSH hRunDlgBg = nullptr;
     HBRUSH hRunDlgInput = nullptr;
+    HWND hwndPowerDlg = nullptr;
+    HWND powerCombo = nullptr;
+    HWND powerDesc = nullptr;
+    HBRUSH hPowerDlgBg = nullptr;
+    HBRUSH hPowerDlgInput = nullptr;
 
     HWND startSearchEdit = nullptr;
     HWND searchEdit = nullptr;
@@ -473,6 +482,21 @@ struct ShellState {
     HGDIOBJ startBufOld = nullptr;
     int startBufW = 0;
     int startBufH = 0;
+    HDC volBufDC = nullptr;
+    HBITMAP volBufBmp = nullptr;
+    HGDIOBJ volBufOld = nullptr;
+    int volBufW = 0;
+    int volBufH = 0;
+    HDC calBufDC = nullptr;
+    HBITMAP calBufBmp = nullptr;
+    HGDIOBJ calBufOld = nullptr;
+    int calBufW = 0;
+    int calBufH = 0;
+    HDC hoverBufDC = nullptr;
+    HBITMAP hoverBufBmp = nullptr;
+    HGDIOBJ hoverBufOld = nullptr;
+    int hoverBufW = 0;
+    int hoverBufH = 0;
     std::vector<std::wstring> expandedFolders;
     std::vector<StartDisplayRow> startRows;
     std::vector<StartRailBtn> startRail;
@@ -680,6 +704,9 @@ void StartPopupSlideFadeAnim(HWND popup, int x, int targetY, int w, int h);
 void StepPopupSlideFadeAnim();
 void TogglePopup(HWND popup, int x, int y, int w, int h);
 void FreeStartMenuBackBuffer();
+void FreeVolPopupBackBuffer();
+void FreeCalPopupBackBuffer();
+void FreeHoverCardBackBuffer();
 bool IsStartFolderExpanded(const std::wstring& folderName);
 void ToggleStartFolderExpanded(const std::wstring& folderName);
 void FilterStartApps(bool preserveScroll = false);
@@ -705,6 +732,8 @@ bool ExecuteRunCommand(const std::wstring& rawInput, bool asAdmin);
 void SubmitRunDialog(HWND hwnd, bool forceAdmin = false);
 LRESULT CALLBACK RunDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void OpenBuiltInRunDialog();
+void SubmitPowerDialog(HWND hwnd);
+void OpenBuiltInPowerDialog();
 int DaysInMonth(int y, int m);
 int FirstWeekdayOfMonth(int y, int m);
 void PaintDarkCalendar(HWND hwnd, HDC hdc);

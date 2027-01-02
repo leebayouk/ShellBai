@@ -1147,7 +1147,7 @@ void PaintHub(HWND hwnd, HDC hdc) {
             SetTextColor(mem, txtRgb);
             RECT tr = b.rc;
 
-            if (b.id == ActionId::OpenExplorer || b.id == ActionId::OpenReg || b.id == ActionId::OpenBackups) {
+            if (b.id == ActionId::OpenExplorer || b.id == ActionId::OpenReg || b.id == ActionId::OpenBackups || b.id == ActionId::OpenCustomize) {
                 float ix = static_cast<float>(b.rc.left + 15);
                 if (b.id == ActionId::OpenExplorer) {
                     Gdiplus::SolidBrush fb(Gdiplus::Color(255, 240, 196, 74));
@@ -1159,6 +1159,12 @@ void PaintHub(HWND hwnd, HDC hdc) {
                     g.DrawRectangle(&rp, ix + 1.0f, cy - 4.6f, 3.6f, 3.6f);
                     g.DrawRectangle(&rp, ix - 4.6f, cy + 1.0f, 3.6f, 3.6f);
                     g.DrawRectangle(&rp, ix + 1.0f, cy + 1.0f, 3.6f, 3.6f);
+                } else if (b.id == ActionId::OpenCustomize) {
+                    Gdiplus::Pen cp(icCol, 1.4f);
+                    g.DrawLine(&cp, ix - 5.0f, cy - 2.4f, ix + 5.0f, cy - 2.4f);
+                    g.DrawLine(&cp, ix - 5.0f, cy + 2.4f, ix + 5.0f, cy + 2.4f);
+                    g.DrawEllipse(&cp, ix - 3.2f, cy - 4.2f, 3.6f, 3.6f);
+                    g.DrawEllipse(&cp, ix - 0.4f, cy + 0.6f, 3.6f, 3.6f);
                 } else {
                     Gdiplus::Pen bp(icCol, 1.45f);
                     g.DrawEllipse(&bp, ix - 5.0f, cy - 5.0f, 10.0f, 10.0f);

@@ -913,15 +913,13 @@ LRESULT CALLBACK StartPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (row.kind != StartRowKind::Header && row.shortcutIdx >= 0) {
                         g_shell.startCtxShortcutIdx = row.shortcutIdx;
                         POINT scr{}; GetCursorPos(&scr);
-                        HMENU m = CreatePopupMenu();
+                        std::vector<ShellMenuItem> rows;
                         if (row.kind == StartRowKind::App) {
-                            AppendMenuW(m, MF_STRING, IDM_START_ITEM_RUN_ADMIN, L"Run as Administrator");
-                            AppendMenuW(m, MF_STRING, IDM_START_ITEM_PIN, L"Pin to Taskbar");
+                            rows.push_back({IDM_START_ITEM_RUN_ADMIN, ShellMenuGlyph::Admin, L"Run as Administrator"});
+                            rows.push_back({IDM_START_ITEM_PIN, ShellMenuGlyph::Pin, L"Pin to Taskbar"});
                         }
-                        AppendMenuW(m, MF_STRING, IDM_START_ITEM_OPEN_DIR, L"Open Folder in ExplorerBai");
-                        UINT chosen = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, scr.x, scr.y, 0, hwnd, nullptr);
-                        DestroyMenu(m);
-                        if (chosen) SendMessageW(hwnd, WM_COMMAND, static_cast<WPARAM>(chosen), 0);
+                        rows.push_back({IDM_START_ITEM_OPEN_DIR, ShellMenuGlyph::Folder, L"Open File Location"});
+                        ShowShellDarkMenu(hwnd, scr, std::move(rows), {}, 196);
                         return 0;
                     }
                 }
@@ -988,7 +986,7 @@ LRESULT CALLBACK SearchPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         }
-        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) { g_shell.lastPopupHiddenHwnd = hwnd; g_shell.lastPopupHiddenTick = GetTickCount64(); ShowWindow(hwnd, SW_HIDE); } return 0;
+        case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) { g_shell.lastPopupHiddenHwnd = hwnd; g_shell.lastPopupHiddenTick = GetTickCount64(); ShowWindow(hwnd, SW_HIDE); FreeCalPopupBackBuffer(); } return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1241,14 +1239,31 @@ void DrawSpeakerGlyph(Gdiplus::Graphics& g, float cx, float cy, float scale, int
     }
 }
 
+void FreeVolPopupBackBuffer() {
+    if (g_shell.volBufDC) {
+        if (g_shell.volBufOld) SelectObject(g_shell.volBufDC, g_shell.volBufOld);
+        DeleteDC(g_shell.volBufDC);
+        g_shell.volBufDC = nullptr;
+        g_shell.volBufOld = nullptr;
+    }
+    if (g_shell.volBufBmp) { DeleteObject(g_shell.volBufBmp); g_shell.volBufBmp = nullptr; }
+    g_shell.volBufW = g_shell.volBufH = 0;
+}
+
 void PaintVolumeFlyout(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_shell.volBufDC || g_shell.volBufW != w || g_shell.volBufH != h) {
+        FreeVolPopupBackBuffer();
+        g_shell.volBufDC = CreateCompatibleDC(hdc);
+        g_shell.volBufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_shell.volBufOld = SelectObject(g_shell.volBufDC, g_shell.volBufBmp);
+        g_shell.volBufW = w;
+        g_shell.volBufH = h;
+    }
+    HDC mem = g_shell.volBufDC;
 
     HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
     FillRect(mem, &rc, bg);
@@ -1420,9 +1435,6 @@ void PaintVolumeFlyout(HWND hwnd, HDC hdc) {
     SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(bd);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 void ApplyVolumeFromFlyoutX(HWND hwnd, int row, int mx) {
@@ -1606,6 +1618,7 @@ LRESULT CALLBACK VolPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_shell.lastPopupHiddenHwnd = hwnd;
                 g_shell.lastPopupHiddenTick = GetTickCount64();
                 ShowWindow(hwnd, SW_HIDE);
+                FreeVolPopupBackBuffer();
                 ClearAppAudioSessions();
             }
             return 0;
@@ -1854,6 +1867,155 @@ void OpenBuiltInRunDialog() {
     }
 }
 
+// ==============================================================================
+// Built-In Stock-Style Alt+F4 Shut Down Windows Dialog (Zero Idle RAM)
+// ==============================================================================
+static const wchar_t* kPowerActionLabels[5] = {
+    L"Shut down",
+    L"Restart",
+    L"Sign out",
+    L"Sleep",
+    L"Lock",
+};
+
+static const wchar_t* kPowerActionDescs[5] = {
+    L"Closes all apps and turns off the PC.",
+    L"Closes all apps, turns off the PC, and then turns it on again.",
+    L"Closes all apps and signs you out of Windows.",
+    L"The PC stays on but uses low power. Apps stay open.",
+    L"Locks the PC and returns to the sign-in screen.",
+};
+
+void SubmitPowerDialog(HWND hwnd) {
+    if (!g_shell.powerCombo) return;
+    int sel = static_cast<int>(SendMessageW(g_shell.powerCombo, CB_GETCURSEL, 0, 0));
+    DestroyWindow(hwnd);
+    switch (sel) {
+        case 0: LaunchPath(L"shutdown.exe", L"/s /t 0"); break;
+        case 1: LaunchPath(L"shutdown.exe", L"/r /t 0"); break;
+        case 2: ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER); break;
+        case 3: LaunchPath(L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0"); break;
+        case 4: LockWorkStation(); break;
+        default: break;
+    }
+}
+
+LRESULT CALLBACK PowerDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            ApplyDarkPopupStyle(hwnd);
+            if (g_shell.hPowerDlgBg) DeleteObject(g_shell.hPowerDlgBg);
+            if (g_shell.hPowerDlgInput) DeleteObject(g_shell.hPowerDlgInput);
+            g_shell.hPowerDlgBg = CreateSolidBrush(RGB(26, 31, 42));
+            g_shell.hPowerDlgInput = CreateSolidBrush(RGB(38, 46, 62));
+
+            HINSTANCE hInst = GetModuleHandleW(nullptr);
+            HWND hdr = CreateWindowExW(0, L"STATIC", L"What do you want the computer to do?",
+                WS_CHILD | WS_VISIBLE, 16, 14, 328, 20, hwnd, nullptr, hInst, nullptr);
+            g_shell.powerCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                16, 40, 328, 180, hwnd, ToMenuId(ID_POWER_COMBO), hInst, nullptr);
+            g_shell.powerDesc = CreateWindowExW(0, L"STATIC", kPowerActionDescs[0],
+                WS_CHILD | WS_VISIBLE, 16, 74, 328, 34, hwnd, nullptr, hInst, nullptr);
+            HWND bOk = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                182, 118, 78, 28, hwnd, ToMenuId(ID_POWER_OK), hInst, nullptr);
+            HWND bCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                266, 118, 78, 28, hwnd, ToMenuId(ID_POWER_CANCEL), hInst, nullptr);
+
+            for (HWND c : {hdr, g_shell.powerCombo, g_shell.powerDesc, bOk, bCancel}) {
+                SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_shell.hFont), TRUE);
+                SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
+            }
+            SendMessageW(hdr, WM_SETFONT, reinterpret_cast<WPARAM>(g_shell.hBoldFont), TRUE);
+            SendMessageW(g_shell.powerDesc, WM_SETFONT, reinterpret_cast<WPARAM>(g_shell.hSmallFont), TRUE);
+
+            for (const wchar_t* lbl : kPowerActionLabels) {
+                SendMessageW(g_shell.powerCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl));
+            }
+            SendMessageW(g_shell.powerCombo, CB_SETCURSEL, 0, 0);
+            return 0;
+        }
+        case WM_ERASEBKGND: {
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_shell.hPowerDlgBg ? g_shell.hPowerDlgBg : g_shell.hPopupBg);
+            return 1;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, RGB(244, 248, 255));
+            SetBkColor(hdc, RGB(38, 46, 62));
+            return reinterpret_cast<LRESULT>(g_shell.hPowerDlgInput ? g_shell.hPowerDlgInput : g_shell.hPopupInput);
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            SetTextColor(hdc, (ctrl == g_shell.powerDesc) ? RGB(172, 186, 206) : RGB(240, 246, 252));
+            SetBkColor(hdc, RGB(26, 31, 42));
+            return reinterpret_cast<LRESULT>(g_shell.hPowerDlgBg ? g_shell.hPowerDlgBg : g_shell.hPopupBg);
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (id == ID_POWER_COMBO && HIWORD(wp) == CBN_SELCHANGE && g_shell.powerCombo && g_shell.powerDesc) {
+                int sel = std::clamp<int>(static_cast<int>(SendMessageW(g_shell.powerCombo, CB_GETCURSEL, 0, 0)), 0, 4);
+                SetWindowTextW(g_shell.powerDesc, kPowerActionDescs[sel]);
+                return 0;
+            }
+            if (id == ID_POWER_OK) { SubmitPowerDialog(hwnd); return 0; }
+            if (id == ID_POWER_CANCEL) { DestroyWindow(hwnd); return 0; }
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (g_shell.hPowerDlgBg) { DeleteObject(g_shell.hPowerDlgBg); g_shell.hPowerDlgBg = nullptr; }
+            if (g_shell.hPowerDlgInput) { DeleteObject(g_shell.hPowerDlgInput); g_shell.hPowerDlgInput = nullptr; }
+            g_shell.hwndPowerDlg = nullptr;
+            g_shell.powerCombo = nullptr;
+            g_shell.powerDesc = nullptr;
+            TrimProcessWorkingSet();
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void OpenBuiltInPowerDialog() {
+    CloseAllPopups();
+    if (g_shell.hwndPowerDlg && IsWindow(g_shell.hwndPowerDlg)) {
+        ForceWindowToForeground(g_shell.hwndPowerDlg);
+        if (g_shell.powerCombo) SetFocus(g_shell.powerCombo);
+        return;
+    }
+
+    static bool regPower = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!regPower) {
+        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = PowerDialogProc; wc.hInstance = hInst;
+        wc.hIcon = LoadAppIcon(false); wc.hIconSm = LoadAppIcon(true);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = g_shell.hPopupBg;
+        wc.lpszClassName = L"ShellBaiPowerDialog";
+        RegisterClassExW(&wc);
+        regPower = true;
+    }
+
+    RECT wr{0, 0, 360, 158};
+    AdjustWindowRectEx(&wr, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST | WS_EX_DLGMODALFRAME);
+    int winW = wr.right - wr.left;
+    int winH = wr.bottom - wr.top;
+    int sx = std::max<int>(0, (GetSystemMetrics(SM_CXSCREEN) - winW) / 2);
+    int sy = std::max<int>(0, (GetSystemMetrics(SM_CYSCREEN) - winH) / 2);
+
+    g_shell.hwndPowerDlg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"ShellBaiPowerDialog", L"Shut Down Windows - ShellBai",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, sx, sy, winW, winH,
+        nullptr, nullptr, hInst, nullptr);
+    if (g_shell.hwndPowerDlg) {
+        ForceWindowToForeground(g_shell.hwndPowerDlg);
+        if (g_shell.powerCombo) SetFocus(g_shell.powerCombo);
+    }
+}
+
 int DaysInMonth(int y, int m) {
     static const int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
@@ -1867,14 +2029,31 @@ int FirstWeekdayOfMonth(int y, int m) {
     return (y + y / 4 - y / 100 + y / 400 + t[std::clamp<int>(m - 1, 0, 11)] + 1) % 7;
 }
 
+void FreeCalPopupBackBuffer() {
+    if (g_shell.calBufDC) {
+        if (g_shell.calBufOld) SelectObject(g_shell.calBufDC, g_shell.calBufOld);
+        DeleteDC(g_shell.calBufDC);
+        g_shell.calBufDC = nullptr;
+        g_shell.calBufOld = nullptr;
+    }
+    if (g_shell.calBufBmp) { DeleteObject(g_shell.calBufBmp); g_shell.calBufBmp = nullptr; }
+    g_shell.calBufW = g_shell.calBufH = 0;
+}
+
 void PaintDarkCalendar(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_shell.calBufDC || g_shell.calBufW != w || g_shell.calBufH != h) {
+        FreeCalPopupBackBuffer();
+        g_shell.calBufDC = CreateCompatibleDC(hdc);
+        g_shell.calBufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_shell.calBufOld = SelectObject(g_shell.calBufDC, g_shell.calBufBmp);
+        g_shell.calBufW = w;
+        g_shell.calBufH = h;
+    }
+    HDC mem = g_shell.calBufDC;
 
     HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
     FillRect(mem, &rc, bg);
@@ -1965,8 +2144,8 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
         bool hov = (cell == g_shell.calHoverCell);
 
         if (isToday || hov) {
-            HBRUSH cb = CreateSolidBrush(isToday ? RGB(0, 168, 224) : RGB(36, 46, 62));
-            HPEN cp = CreatePen(PS_SOLID, 1, isToday ? RGB(0, 210, 255) : RGB(58, 72, 94));
+            HBRUSH cb = CreateSolidBrush(isToday ? ShellAccentColor() : ShellHoverColor());
+            HPEN cp = CreatePen(PS_SOLID, 1, isToday ? ShellAccentColor() : ShellBorderColor());
             HGDIOBJ ob = SelectObject(mem, cb), op = SelectObject(mem, cp);
             RoundRect(mem, cr.left, cr.top, cr.right, cr.bottom, 7, 7);
             SelectObject(mem, ob); SelectObject(mem, op);
@@ -1974,20 +2153,17 @@ void PaintDarkCalendar(HWND hwnd, HDC hdc) {
         }
 
         SelectObject(mem, isToday ? g_shell.hBoldFont : g_shell.hSmallFont);
-        SetTextColor(mem, isToday ? RGB(255, 255, 255) : (inMonth ? RGB(230, 238, 248) : RGB(94, 106, 124)));
+        SetTextColor(mem, isToday ? RGB(10, 14, 20) : (inMonth ? RGB(230, 238, 248) : RGB(94, 106, 124)));
         std::wstring dStr = std::to_wstring(dispDay);
         DrawTextW(mem, dStr.c_str(), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(50, 62, 82));
+    HPEN border = CreatePen(PS_SOLID, 1, ShellBorderColor());
     HGDIOBJ op = SelectObject(mem, border), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
     Rectangle(mem, 0, 0, w, h);
     SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(border);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 LRESULT CALLBACK CalPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

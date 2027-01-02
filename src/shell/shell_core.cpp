@@ -329,6 +329,27 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 }
             }
 
+            if (g_shell.hwndBar && IsWindow(g_shell.hwndBar) && kb->vkCode == VK_F4) {
+                bool altHeld = g_shell.altKeyDown || ((kb->flags & LLKHF_ALTDOWN) != 0);
+                bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (altHeld && !ctrlHeld && !shiftHeld && !g_shell.winKeyDown) {
+                    HWND fg = GetForegroundWindow();
+                    bool onDesktopOrBar = (fg == nullptr || fg == g_shell.hwndDesktop || fg == g_shell.hwndBar || fg == g_shell.hwndTrayHost);
+                    if (!onDesktopOrBar && fg) {
+                        wchar_t cls[64]{};
+                        if (GetClassNameW(fg, cls, 64) > 0) {
+                            onDesktopOrBar = (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+                                              _wcsicmp(cls, L"ShellBaiDesktopHost") == 0 || _wcsicmp(cls, L"ShellBaiTaskbar") == 0);
+                        }
+                    }
+                    if (onDesktopOrBar) {
+                        PostMessageW(g_shell.hwndBar, WM_SHELLBAI_POWER_DLG, 0, 0);
+                        return 1;
+                    }
+                }
+            }
+
             if (kb->vkCode == VK_ESCAPE) {
                 if (g_shell.altTabActive && g_shell.hwndBar && IsWindow(g_shell.hwndBar)) {
                     PostMessageW(g_shell.hwndBar, WM_SHELLBAI_ALTTAB_CANCEL, 0, 0);
@@ -414,6 +435,8 @@ void CloseAllPopups() {
         if (p && IsWindowVisible(p)) ShowWindow(p, SW_HIDE);
     }
     FreeStartMenuBackBuffer();
+    FreeVolPopupBackBuffer();
+    FreeCalPopupBackBuffer();
     ClearAppAudioSessions();
 }
 
@@ -927,36 +950,33 @@ void BuildDesktopWallpaperCache(int w, int h, bool forceReload) {
     }
 
     FreeDesktopWallpaperCache();
+    g_shell.cachedWallpaperPath = pathStr;
+    if (pathStr.empty()) {
+        // Solid color desktop: skip allocating an 8-15 MB full-screen bitmap!
+        return;
+    }
+
+    Gdiplus::Image img(pathStr.c_str());
+    if (img.GetLastStatus() != Gdiplus::Ok || img.GetWidth() == 0 || img.GetHeight() == 0) {
+        return;
+    }
+
     HDC screenDC = GetDC(nullptr);
     g_shell.deskWallDC = CreateCompatibleDC(screenDC);
     g_shell.deskWallBmp = CreateCompatibleBitmap(screenDC, w, h);
     g_shell.deskWallOld = SelectObject(g_shell.deskWallDC, g_shell.deskWallBmp);
     g_shell.deskWallW = w;
     g_shell.deskWallH = h;
-    g_shell.cachedWallpaperPath = pathStr;
-
-    bool painted = false;
-    if (!pathStr.empty()) {
-        Gdiplus::Image img(pathStr.c_str());
-        if (img.GetLastStatus() == Gdiplus::Ok && img.GetWidth() > 0 && img.GetHeight() > 0) {
-            Gdiplus::Graphics g(g_shell.deskWallDC);
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            double iw = static_cast<double>(img.GetWidth());
-            double ih = static_cast<double>(img.GetHeight());
-            double scale = std::max<double>(static_cast<double>(w) / iw, static_cast<double>(h) / ih);
-            int dw = static_cast<int>(iw * scale);
-            int dh = static_cast<int>(ih * scale);
-            g.DrawImage(&img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-            painted = true;
-        }
-    }
-    if (!painted) {
-        RECT full{0, 0, w, h};
-        HBRUSH bg = CreateSolidBrush(RGB(14, 42, 78));
-        FillRect(g_shell.deskWallDC, &full, bg);
-        DeleteObject(bg);
-    }
     ReleaseDC(nullptr, screenDC);
+
+    Gdiplus::Graphics g(g_shell.deskWallDC);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    double iw = static_cast<double>(img.GetWidth());
+    double ih = static_cast<double>(img.GetHeight());
+    double scale = std::max<double>(static_cast<double>(w) / iw, static_cast<double>(h) / ih);
+    int dw = static_cast<int>(iw * scale);
+    int dh = static_cast<int>(ih * scale);
+    g.DrawImage(&img, (w - dw) / 2, (h - dh) / 2, dw, dh);
 }
 
 bool IsRecycleBinNonEmpty() {
@@ -1006,29 +1026,64 @@ void OpenRecycleBinFolder() {
     }
 
     AllowSetForegroundWindow(ASFW_ANY);
+    bool weOwnShell = (g_shell.hwndTrayHost != nullptr) || (FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr);
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_ASYNCOK | SEE_MASK_FLAG_NO_UI;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
     sei.hwnd = g_shell.hwndBar;
     sei.lpVerb = L"open";
     sei.lpFile = L"explorer.exe";
-    sei.lpParameters = L"/n,::{645FF040-5081-101B-9F08-00AA002F954E}";
+    sei.lpParameters = L"/separate,::{645FF040-5081-101B-9F08-00AA002F954E}";
     sei.nShow = SW_SHOWNORMAL;
     ShellExecuteExW(&sei);
+    HANDLE hSpawnedProc = sei.hProcess;
 
-    // Watch briefly for the newly spawned Recycle Bin window and bring it straight to foreground
+    // Watch for the Recycle Bin window, foreground it, and when closed terminate the spawned explorer.exe (only in full shell mode)
     HWND targetBar = g_shell.hwndBar;
-    std::thread([targetBar]() {
-        for (int attempt = 0; attempt < 15; ++attempt) {
-            Sleep(80);
-            HWND rb = FindOpenRecycleBinWindow();
+    std::thread([targetBar, hSpawnedProc, weOwnShell]() {
+        HWND rb = nullptr;
+        DWORD rbPid = 0;
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            Sleep(60);
+            rb = FindOpenRecycleBinWindow();
             if (rb && IsWindow(rb)) {
+                GetWindowThreadProcessId(rb, &rbPid);
                 if (targetBar && IsWindow(targetBar)) {
                     PostMessageW(targetBar, WM_SHELLBAI_ACTIVATE_HWND, 0, reinterpret_cast<LPARAM>(rb));
                 }
                 break;
             }
         }
+        if (weOwnShell && rb && IsWindow(rb)) {
+            while (IsWindow(rb) && IsWindowVisible(rb) && (!targetBar || IsWindow(targetBar))) {
+                Sleep(250);
+            }
+            if (rbPid != 0 && (!targetBar || IsWindow(targetBar))) {
+                // Only terminate the temporary explorer.exe if no other visible Explorer folder belongs to it
+                struct PidWinCheck { DWORD pid; bool hasOther; } check{rbPid, false};
+                EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                    if (!IsWindowVisible(h)) return TRUE;
+                    auto* c = reinterpret_cast<PidWinCheck*>(lp);
+                    DWORD p = 0;
+                    GetWindowThreadProcessId(h, &p);
+                    if (p == c->pid) {
+                        wchar_t cls[64]{};
+                        if (GetClassNameW(h, cls, 64) > 0 && _wcsicmp(cls, L"CabinetWClass") == 0) {
+                            c->hasOther = true;
+                            return FALSE;
+                        }
+                    }
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&check));
+                if (!check.hasOther) {
+                    if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, rbPid)) {
+                        TerminateProcess(h, 0);
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+        if (hSpawnedProc) CloseHandle(hSpawnedProc);
     }).detach();
 }
 
@@ -1782,7 +1837,8 @@ void PaintDesktopHost(HWND hwnd, HDC hdc, const RECT& dirty) {
         BitBlt(mem, 0, 0, dw, dh, g_shell.deskWallDC, dx, dy, SRCCOPY);
     } else {
         RECT localRc{0, 0, dw, dh};
-        HBRUSH bg = CreateSolidBrush(RGB(14, 42, 78));
+        COLORREF sysDesk = GetSysColor(COLOR_BACKGROUND);
+        HBRUSH bg = CreateSolidBrush(sysDesk ? sysDesk : RGB(14, 24, 42));
         FillRect(mem, &localRc, bg);
         DeleteObject(bg);
     }
@@ -2096,6 +2152,9 @@ LRESULT CALLBACK DesktopHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_SHELLBAI_SHCHANGE:
             RefreshRecycleBinIconOnly();
+            return 0;
+        case WM_CLOSE:
+            OpenBuiltInPowerDialog();
             return 0;
         case WM_DESTROY:
             if (g_shell.shChangeNotifyId) {

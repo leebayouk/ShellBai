@@ -519,7 +519,7 @@ void RebuildTaskbarSlots(bool forceRebuild) {
             hwnd == g_shell.hwndToast || hwnd == g_shell.hwndVolOsd || hwnd == g_shell.hwndHoverCard || hwnd == g_shell.hwndAltTab ||
             hwnd == g_shell.hwndStartPopup || hwnd == g_shell.hwndSearchPopup ||
             hwnd == g_shell.hwndClipPopup || hwnd == g_shell.hwndVolPopup ||
-            hwnd == g_shell.hwndCalPopup || hwnd == g_shell.hwndRunDlg || hwnd == g_shell.hwndCustomize || hwnd == g_shellMenu.hwnd) return TRUE;
+            hwnd == g_shell.hwndCalPopup || hwnd == g_shell.hwndRunDlg || hwnd == g_shell.hwndPowerDlg || hwnd == g_shell.hwndCustomize || hwnd == g_shellMenu.hwnd) return TRUE;
         LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if (ex & WS_EX_TOOLWINDOW) return TRUE;
         if (GetWindow(hwnd, GW_OWNER) != nullptr && !(ex & WS_EX_APPWINDOW)) return TRUE;
@@ -1062,7 +1062,7 @@ void TriggerSlotAction(const BarSlot& s, bool isRightClick) {
                 LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
                 if (ex & WS_EX_TOOLWINDOW) return TRUE;
                 wchar_t t[32]{};
-                if (GetWindowTextW(h, t, 32) <= 0) return TRUE;
+                if (InternalGetWindowText(h, t, 32) <= 0) return TRUE;
                 reinterpret_cast<std::vector<HWND>*>(lp)->push_back(h);
                 return TRUE;
             }, reinterpret_cast<LPARAM>(&toMinimize));
@@ -1159,11 +1159,12 @@ void UpdateFullscreenAutoHide() {
                         (g_shell.hwndVolPopup && IsWindowVisible(g_shell.hwndVolPopup)) ||
                         (g_shell.hwndCalPopup && IsWindowVisible(g_shell.hwndCalPopup)) ||
                         (g_shell.hwndRunDlg && IsWindowVisible(g_shell.hwndRunDlg)) ||
+                        (g_shell.hwndPowerDlg && IsWindowVisible(g_shell.hwndPowerDlg)) ||
                         g_shell.altTabActive;
     if (!anyPopupOpen && fg && fg != g_shell.hwndBar && fg != g_shell.hwndDesktop && fg != g_shell.hwndTrayHost &&
         fg != g_shell.hwndVolOsd && fg != g_shell.hwndHoverCard && fg != g_shell.hwndToast && fg != g_shell.hwndAltTab &&
         fg != g_shell.hwndStartPopup && fg != g_shell.hwndSearchPopup && fg != g_shell.hwndClipPopup &&
-        fg != g_shell.hwndVolPopup && fg != g_shell.hwndCalPopup && fg != g_shell.hwndRunDlg && fg != g_shell.hwndCustomize) {
+        fg != g_shell.hwndVolPopup && fg != g_shell.hwndCalPopup && fg != g_shell.hwndRunDlg && fg != g_shell.hwndPowerDlg && fg != g_shell.hwndCustomize) {
         wchar_t cls[64]{};
         GetClassNameW(fg, cls, 64);
         if (_wcsicmp(cls, L"Progman") != 0 && _wcsicmp(cls, L"WorkerW") != 0 && _wcsicmp(cls, L"ShellBaiDesktopHost") != 0) {
@@ -1234,7 +1235,9 @@ void ActivateWindowCleanly(HWND target) {
 
     if (IsIconic(target)) {
         WINDOWPLACEMENT wp{sizeof(wp)};
+        bool wasMax = false;
         if (GetWindowPlacement(target, &wp)) {
+            wasMax = (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
             RECT& nr = wp.rcNormalPosition;
             if (nr.right < -5000 || nr.bottom < -5000) {
                 int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN) - g_shell.taskbarHeight;
@@ -1242,14 +1245,13 @@ void ActivateWindowCleanly(HWND target) {
                 SetWindowPlacement(target, &wp);
             }
         }
-        ShowWindowAsync(target, SW_RESTORE);
+        ShowWindowAsync(target, wasMax ? SW_SHOWMAXIMIZED : SW_RESTORE);
     } else if (!IsWindowVisible(target)) {
-        ShowWindowAsync(target, SW_SHOW);
+        ShowWindowAsync(target, IsZoomed(target) ? SW_SHOWMAXIMIZED : SW_SHOW);
     }
 
-    // Kernel-asynchronous Alt+Tab activation: NEVER calls AttachThreadInput, so busy games/apps never stall the shell!
+    // Preserve maximized/fullscreen state cleanly without shrinking to 50% (avoid SwitchToThisWindow restore quirk)
     AllowSetForegroundWindow(ASFW_ANY);
-    SwitchToThisWindow(target, TRUE);
     SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
     SetForegroundWindow(target);
 
@@ -1371,7 +1373,7 @@ void HandleAltTabStep(bool backwards) {
             if (h == g_shell.hwndBar || h == g_shell.hwndDesktop || h == g_shell.hwndTrayHost ||
                 h == g_shell.hwndAltTab || h == g_shell.hwndToast || h == g_shell.hwndVolOsd ||
                 h == g_shell.hwndStartPopup || h == g_shell.hwndSearchPopup ||
-                h == g_shell.hwndClipPopup || h == g_shell.hwndVolPopup || h == g_shell.hwndCalPopup || h == g_shell.hwndRunDlg || h == g_shell.hwndCustomize) return TRUE;
+                h == g_shell.hwndClipPopup || h == g_shell.hwndVolPopup || h == g_shell.hwndCalPopup || h == g_shell.hwndRunDlg || h == g_shell.hwndPowerDlg || h == g_shell.hwndCustomize) return TRUE;
             LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
             if (ex & WS_EX_TOOLWINDOW) return TRUE;
             if (GetWindow(h, GW_OWNER) != nullptr && !(ex & WS_EX_APPWINDOW)) return TRUE;
@@ -1743,7 +1745,7 @@ void SnapForegroundWindow(WPARAM vkDir) {
     if (!fg || !IsWindow(fg)) return;
     if (fg == g_shell.hwndBar || fg == g_shell.hwndDesktop || fg == g_shell.hwndTrayHost ||
         fg == g_shell.hwndStartPopup || fg == g_shell.hwndSearchPopup || fg == g_shell.hwndClipPopup ||
-        fg == g_shell.hwndVolPopup || fg == g_shell.hwndCalPopup || fg == g_shell.hwndRunDlg) return;
+        fg == g_shell.hwndVolPopup || fg == g_shell.hwndCalPopup || fg == g_shell.hwndRunDlg || fg == g_shell.hwndPowerDlg) return;
 
     HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)};
@@ -1778,12 +1780,24 @@ void UnregisterHoverThumbnails() {
     g_shell.hoverCloseIdx = -1;
 }
 
+void FreeHoverCardBackBuffer() {
+    if (g_shell.hoverBufDC) {
+        if (g_shell.hoverBufOld) SelectObject(g_shell.hoverBufDC, g_shell.hoverBufOld);
+        DeleteDC(g_shell.hoverBufDC);
+        g_shell.hoverBufDC = nullptr;
+        g_shell.hoverBufOld = nullptr;
+    }
+    if (g_shell.hoverBufBmp) { DeleteObject(g_shell.hoverBufBmp); g_shell.hoverBufBmp = nullptr; }
+    g_shell.hoverBufW = g_shell.hoverBufH = 0;
+}
+
 void HideTaskbarHoverCard() {
     if (g_shell.hwndBar) KillTimer(g_shell.hwndBar, TIMER_HOVER_CARD_HIDE_ID);
     UnregisterHoverThumbnails();
     if (g_shell.hwndHoverCard && IsWindowVisible(g_shell.hwndHoverCard)) {
         ShowWindow(g_shell.hwndHoverCard, SW_HIDE);
     }
+    FreeHoverCardBackBuffer();
 }
 
 void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
@@ -1791,9 +1805,15 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!g_shell.hoverBufDC || g_shell.hoverBufW != w || g_shell.hoverBufH != h) {
+        FreeHoverCardBackBuffer();
+        g_shell.hoverBufDC = CreateCompatibleDC(hdc);
+        g_shell.hoverBufBmp = CreateCompatibleBitmap(hdc, w, h);
+        g_shell.hoverBufOld = SelectObject(g_shell.hoverBufDC, g_shell.hoverBufBmp);
+        g_shell.hoverBufW = w;
+        g_shell.hoverBufH = h;
+    }
+    HDC mem = g_shell.hoverBufDC;
 
     HBRUSH bg = CreateSolidBrush(ShellPopupBgColor());
     FillRect(mem, &rc, bg);
@@ -1866,9 +1886,6 @@ void PaintTaskbarHoverCard(HWND hwnd, HDC hdc) {
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 LRESULT CALLBACK HoverCardWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1958,6 +1975,16 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
     }
     if (!g_shell.hwndHoverCard) return;
 
+    // Position and show the DWM destination window FIRST (and never call SetWindowRgn on a DWM thumbnail host!)
+    RECT barRc{}; GetWindowRect(g_shell.hwndBar, &barRc);
+    int anchorX = static_cast<int>(barRc.left) + (static_cast<int>(s.rc.left) + static_cast<int>(s.rc.right)) / 2;
+    int x = std::clamp<int>(anchorX - totalW / 2, 6, std::max<int>(6, static_cast<int>(barRc.right) - totalW - 6));
+    int y = std::max<int>(6, static_cast<int>(barRc.top) - totalH - 6);
+    SetWindowPos(g_shell.hwndHoverCard, HWND_TOPMOST, x, y, totalW, totalH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    BOOL dwmEnabled = FALSE;
+    DwmIsCompositionEnabled(&dwmEnabled);
+
     for (int i = 0; i < count; ++i) {
         HWND target = validWins[static_cast<size_t>(i)];
         int cx = pad + i * (cardW + gap);
@@ -1971,7 +1998,7 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
         item.closeRc = {cx + cardW - 22, pad + 2, cx + cardW - 2, pad + 22};
         item.thumbRc = {cx + 4, pad + 26, cx + cardW - 4, pad + cardH - 4};
 
-        if (!IsIconic(target)) {
+        if (dwmEnabled && !IsIconic(target)) {
             HTHUMBNAIL ht = nullptr;
             if (SUCCEEDED(DwmRegisterThumbnail(g_shell.hwndHoverCard, target, &ht)) && ht) {
                 SIZE srcSz{};
@@ -2004,13 +2031,8 @@ void ShowTaskbarHoverCardForSlot(const BarSlot& s) {
         g_shell.hoverThumbs.push_back(std::move(item));
     }
 
-    RECT barRc{}; GetWindowRect(g_shell.hwndBar, &barRc);
-    int anchorX = static_cast<int>(barRc.left) + (static_cast<int>(s.rc.left) + static_cast<int>(s.rc.right)) / 2;
-    int x = std::clamp<int>(anchorX - totalW / 2, 6, std::max<int>(6, static_cast<int>(barRc.right) - totalW - 6));
-    int y = std::max<int>(6, static_cast<int>(barRc.top) - totalH - 6);
-    SetWindowRgn(g_shell.hwndHoverCard, CreateRoundRectRgn(0, 0, totalW + 1, totalH + 1, 16, 16), TRUE);
-    SetWindowPos(g_shell.hwndHoverCard, HWND_TOPMOST, x, y, totalW, totalH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_shell.hwndHoverCard, nullptr, FALSE);
+    UpdateWindow(g_shell.hwndHoverCard);
 }
 
 LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2090,6 +2112,10 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SHELLBAI_RUN_DLG:
             ShowTaskbarImmediately();
             OpenBuiltInRunDialog();
+            return 0;
+        case WM_SHELLBAI_POWER_DLG:
+            ShowTaskbarImmediately();
+            OpenBuiltInPowerDialog();
             return 0;
         case WM_SHELLBAI_WIND: {
             BarSlot tmp{BarSlotKind::ShowDesktop};
@@ -2183,6 +2209,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_PAINT: { PAINTSTRUCT ps{}; HDC hdc = BeginPaint(hwnd, &ps); PaintTaskbar(hwnd, hdc); EndPaint(hwnd, &ps); return 0; }
 
         case WM_LBUTTONDOWN: {
+            HideTaskbarHoverCard();
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             g_shell.barMouseDown = false;
             g_shell.barDragging = false;
@@ -2320,9 +2347,11 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_LBUTTONDBLCLK: {
+            HideTaskbarHoverCard();
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             for (const auto& s : g_shell.slots) {
-                if (PtInRect(&s.rc, pt) && s.kind == BarSlotKind::TrayApp &&
+                if (!PtInRect(&s.rc, pt)) continue;
+                if (s.kind == BarSlotKind::TrayApp &&
                     s.trayIdx >= 0 && static_cast<size_t>(s.trayIdx) < g_shell.trayIcons.size()) {
                     const auto& ti = g_shell.trayIcons[static_cast<size_t>(s.trayIdx)];
                     if (ti.ownerHwnd && IsWindow(ti.ownerHwnd) && ti.callbackMsg) {
@@ -2339,8 +2368,11 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             PostMessageW(ti.ownerHwnd, ti.callbackMsg, ti.uID, WM_LBUTTONDBLCLK);
                         }
                     }
-                    break;
+                } else {
+                    // Never drop rapid clicks on Start, AppIcon, Volume, Clock, Search, Files, Clip, or ShowDesktop!
+                    TriggerSlotAction(s, false);
                 }
+                break;
             }
             return 0;
         }
@@ -2446,7 +2478,7 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // Strict Game Mode pause: zero background polling while a fullscreen game is active
                 if (!g_shell.hiddenForFullscreen) {
                     UpdateTrayStrings(false);
-                    RebuildTaskbarSlots(false);
+                    if (!g_shell.barMouseDown) RebuildTaskbarSlots(false);
                     RefreshRecycleBinIconOnly();
                     bool anyOpen = (g_shell.hwndStartPopup && IsWindowVisible(g_shell.hwndStartPopup)) ||
                                    (g_shell.hwndVolPopup && IsWindowVisible(g_shell.hwndVolPopup)) ||
@@ -2661,6 +2693,9 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_shell.volOsdAnimActive = false;
             FreeTaskbarBackBuffer();
             FreeStartMenuBackBuffer();
+            FreeVolPopupBackBuffer();
+            FreeCalPopupBackBuffer();
+            FreeHoverCardBackBuffer();
             FreeVolOsdBackBuffer();
             FreeAltTabBackBuffer();
             CloseShellDarkMenu();
@@ -2701,13 +2736,13 @@ LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             CleanupSnipOverlay();
             ClearAppAudioSessions();
-            for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartTooltip, g_shell.hwndCalTooltip, g_shell.hwndToast, g_shell.hwndVolOsd, g_shell.hwndHoverCard, g_shell.hwndAltTab, g_shell.hwndRunDlg, g_shell.hwndStartPopup,
+            for (HWND p : {g_shell.hwndDesktop, g_shell.hwndTrayHost, g_shell.hwndTooltip, g_shell.hwndStartTooltip, g_shell.hwndCalTooltip, g_shell.hwndToast, g_shell.hwndVolOsd, g_shell.hwndHoverCard, g_shell.hwndAltTab, g_shell.hwndRunDlg, g_shell.hwndPowerDlg, g_shell.hwndStartPopup,
                            g_shell.hwndSearchPopup, g_shell.hwndClipPopup, g_shell.hwndVolPopup, g_shell.hwndCalPopup}) {
                 if (p && IsWindow(p)) DestroyWindow(p);
             }
             g_shell.hwndDesktop = g_shell.hwndTrayHost = g_shell.hwndTooltip = g_shell.hwndStartTooltip = g_shell.hwndCalTooltip = g_shell.hwndToast = g_shell.hwndVolOsd = g_shell.hwndHoverCard = g_shell.hwndAltTab = nullptr;
             g_shell.hwndStartPopup = g_shell.hwndSearchPopup = g_shell.hwndClipPopup = nullptr;
-            g_shell.hwndVolPopup = g_shell.hwndCalPopup = g_shell.hwndRunDlg = nullptr;
+            g_shell.hwndVolPopup = g_shell.hwndCalPopup = g_shell.hwndRunDlg = g_shell.hwndPowerDlg = nullptr;
 
             if (g_shell.hidStockTaskbar) SetStockTaskbarVisible(true);
 
@@ -2813,6 +2848,13 @@ void OpenShellTaskbar() {
 }
 
 bool HandleShellAccelerator(const MSG& msg) {
+    if (g_shell.hwndPowerDlg && IsWindow(g_shell.hwndPowerDlg) && GetAncestor(msg.hwnd, GA_ROOT) == g_shell.hwndPowerDlg) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_ESCAPE) { DestroyWindow(g_shell.hwndPowerDlg); return true; }
+            if (msg.wParam == VK_RETURN) { SubmitPowerDialog(g_shell.hwndPowerDlg); return true; }
+        }
+        return false;
+    }
     if (g_shell.hwndRunDlg && IsWindow(g_shell.hwndRunDlg) && GetAncestor(msg.hwnd, GA_ROOT) == g_shell.hwndRunDlg) {
         if (msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_ESCAPE) {

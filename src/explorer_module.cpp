@@ -474,7 +474,8 @@ void RebuildBreadcrumbs() {
         pos = next + 1;
     }
 
-    HDC hdc = g_exp.hwndMain ? GetDC(g_exp.hwndMain) : GetDC(nullptr);
+    HWND dcWnd = g_exp.hwndMain;
+    HDC hdc = GetDC(dcWnd);
     HGDIOBJ oldF = SelectObject(hdc, g_exp.hSmallFont ? g_exp.hSmallFont : g_exp.hFont);
     int maxW = std::max<int>(40, (g_exp.addrFrameRc.right - g_exp.addrFrameRc.left) - 14);
 
@@ -485,7 +486,7 @@ void RebuildBreadcrumbs() {
         widths.push_back(std::clamp<int>(static_cast<int>(sz.cx) + 12, 24, 150));
     }
     SelectObject(hdc, oldF);
-    ReleaseDC(g_exp.hwndMain, hdc);
+    ReleaseDC(dcWnd, hdc);
 
     size_t startIdx = 0;
     auto totalWidth = [&](size_t from) {
